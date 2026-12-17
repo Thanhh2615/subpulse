@@ -1,0 +1,13 @@
+# Troubleshooting Guide
+
+| Symptom | Likely Cause | Fix |
+| :--- | :--- | :--- |
+| **"Chưa cấp quyền thu âm tab" / audio capture does not start** | Chrome MV3 requires an explicit gesture (`activeTab`) from the extension Popup before calling `chrome.tabCapture`. | Click the **SubPulse** icon in your browser toolbar on the active video tab and click **Bật dịch âm thanh tab này**. |
+| **`AUTH_REQUIRED` or HTTP `401` / `403` / WebSocket `1008`** | Invalid/expired API key or selected Gemini model lacks `bidiGenerateContent` Live API support. | Open **Cài đặt API -> Engine & Model**, paste your valid key, click **Tải model** to refresh supported models, then click **Kiểm tra kết nối Engine đang chọn**. |
+| **Gemini key works for Flash but fails Live WebSocket** | Free/restricted key only has `generateContent` permission, not `bidiGenerateContent`. | Switch **Engine âm thanh** to **Gemini Flash Audio VAD** (`gemini-audio-vad`) in Engine & Model settings. |
+| **HTTP `429` rate limit during fast anime/movie scenes** | Too many uncached requests or low-tier RPM quota. | Enable **Gemini Flash** or increase `lookaheadSeconds`; SubPulse automatically honors `Retry-After` headers and cools down batches cleanly. |
+| **`HTTP 404` on OpenAI-Compatible base URL** | Incorrect base URL path (missing `/v1`) or incompatible model ID. | Ensure Base URL ends cleanly (e.g. `https://api.groq.com/openai/v1` or `http://127.0.0.1:11434/v1`) and click **Tải model** to select a valid model ID. |
+| **Subtitles disappear when entering Fullscreen on an embedded video** | Cross-origin `<iframe>` fullscreen moved video out of the top page's root element. | Ensure `FrameArbiter` and `content.js` reloaded cleanly; refresh the video tab once after upgrading or reloading unpacked extension files. |
+| **`Extension context invalidated` logged after reloading extension** | Tabs opened *before* reloading SubPulse still ran the old content script until refreshed. | Refresh existing video tabs (`F5`) once after updating/reloading the unpacked extension. |
+| **Muted video produces no live audio translation** | `<video muted>` produces silent PCM (`0` energy) until browser playback outputs audio to tab capture, OR you only muted the element instead of using Silent Monitor. | Unmute the HTML5 video player itself, then enable **Tắt loa** in SubPulse Popup (`MuteNode` Silent Monitor) so SubPulse still receives full audio silently. |
+| **Companion WebSocket refuses connection** | Token mismatch, wrong port, or `start-companion.ps1` not running. | Re-run `.\companion\start-companion.ps1`, copy the exact token from `%LOCALAPPDATA%\SubPulse\companion_token.txt`, and run **Kiểm tra kết nối Local Companion**. |
