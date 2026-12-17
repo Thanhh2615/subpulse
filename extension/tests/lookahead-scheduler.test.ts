@@ -1,0 +1,468 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createLookaheadScheduler } from '../src/core/lookahead-scheduler';
+import type { BilingualContextPair, SubtitleCue } from '../src/shared/types';
+
+function makeDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function buildCues(): SubtitleCue[] {
+  return Array.from({ length: 12 }, (_, idx) => ({
+    startSec: idx * 5,
+    endSec: idx * 5 + 4,
+    text: `Line ${idx}`,
+  }));
+}
+
+describe('createLookaheadScheduler', () => {
+  it('prefetches lookahead cues in batches with context overlap and serves cached cues at 0ms', async () => {
+    const cues = buildCues();
+    const calls: Array<{ items: readonly string[]; context: readonly string[] }> = [];
+    const onCueReady = vi.fn();
+
+    const translateBatch = vi.fn(
+      async (items: readonly string[], contextLines: readonly string[]) => {
+        calls.push({ items, context: contextLines });
+        return items.map((s) => `VI:${s}`);
+      },
+    );
+
+    const scheduler = createLookaheadScheduler({
+      translateBatch,
+      lookaheadSeconds: 30,
+      batchSize: 4,
+      contextSize: 2,
+      onCueReady,
+    });
+
+    scheduler.setCues(cues);
+
+    const beforeFetch = scheduler.updatePlaybackTime(1);
+    expect(beforeFetch).toEqual({
+      cueIndex: 0,
+      originalText: 'Line 0',
+      translatedText: '',
+      isTranslated: false,
+      latencyMs: null,
+    });
+
+    await vi.waitFor(() => {
+      expect(translateBatch).toHaveBeenCalled();
+    });
+
+    // Cached cue is returned synchronously at 0ms latency
+    const afterFetch = scheduler.updatePlaybackTime(6);
+    expect(afterFetch).toEqual({
+      cueIndex: 1,
+      originalText: 'Line 1',
+      translatedText: 'VI:Line 1',
+      isTranslated: true,
+      latencyMs: 0,
+    });
+    expect(calls[0]?.items).toEqual(['Line 0', 'Line 1', 'Line 2', 'Line 3']);
+
+    // Advancing triggers next batch with 2 context lines from previous translated cues
+    scheduler.updatePlaybackTime(16);
+    await vi.waitFor(() => {
+      expect(calls.length).toBeGreaterThanOrEqual(2);
+    });
+    expect(calls[1]?.context).toEqual(['Line 2', 'Line 3']);
+  });
+
+  it('cancels stale generation batches on seek so delayed responses never corrupt new seek position', async () => {
+    const cues: SubtitleCue[] = [
+      { startSec: 0, endSec: 4, text: 'Intro' },
+      { startSec: 5, endSec: 9, text: 'Second' },
+      { startSec: 1200, endSec: 1204, text: 'Late scene one' },
+      { startSec: 1205, endSec: 1209, text: 'Late scene two' },
+    ];
+
+    const gen1Deferred = makeDeferred<string[]>();
+    const signals: AbortSignal[] = [];
+
+    const translateBatch = vi.fn(
+      (items: readonly string[], _ctx: readonly string[], signal: AbortSignal) => {
+        signals.push(signal);
+        if (items[0] === 'Intro') {
+          return gen1Deferred.promise;
+        }
+        return Promise.resolve(items.map((t) => `VI:${t}`));
+      },
+    );
+
+    const onCueReady = vi.fn();
+    const scheduler = createLookaheadScheduler({
+      translateBatch,
+      lookaheadSeconds: 30,
+      batchSize: 8,
+      onCueReady,
+    });
+    scheduler.setCues(cues);
+
+    scheduler.updatePlaybackTime(1);
+    expect(signals).toHaveLength(1);
+    expect(signals[0]?.aborted).toBe(false);
+
+    // User jumps far ahead before generation 1 finishes
+    scheduler.onSeek(1201);
+    expect(signals[0]?.aborted).toBe(true);
+
+    await vi.waitFor(() => {
+      const snap = scheduler.updatePlaybackTime(1201);
+      expect(snap?.translatedText).toBe('VI:Late scene one');
+    });
+
+    // Resolve the stale generation 1 batch late with poisoned strings
+    gen1Deferred.resolve(['STALE_POISON_1', 'STALE_POISON_2']);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Returning to index 0 must NOT show stale poisoned translation from aborted gen 1
+    const snapIntro = scheduler.updatePlaybackTime(1);
+    expect(snapIntro?.translatedText).not.toBe('STALE_POISON_1');
+  });
+
+  it('preserves cached translations when incremental cues are appended via setCues', async () => {
+    const translateBatch = vi.fn(async (items: readonly string[]) =>
+      items.map((s) => `VI:${s}`),
+    );
+    const scheduler = createLookaheadScheduler({
+      translateBatch,
+      lookaheadSeconds: 30,
+      batchSize: 8,
+    });
+
+    const initialCue: SubtitleCue = { startSec: 1, endSec: 4, text: 'First cue' };
+    scheduler.setCues([initialCue]);
+    await vi.waitFor(() => {
+      expect(scheduler.updatePlaybackTime(2)?.translatedText).toBe('VI:First cue');
+    });
+
+    const callsBefore = translateBatch.mock.calls.length;
+
+    // Incremental playlist update merges a second cue without wiping cue #1
+    scheduler.setCues([
+      initialCue,
+      { startSec: 6, endSec: 9, text: 'Second cue' },
+    ]);
+
+    expect(scheduler.updatePlaybackTime(2)?.translatedText).toBe('VI:First cue');
+    await vi.waitFor(() => {
+      expect(scheduler.updatePlaybackTime(7)?.translatedText).toBe('VI:Second cue');
+    });
+    expect(translateBatch.mock.calls[callsBefore]?.[0]).toEqual(['Second cue']);
+  });
+
+  it('passes bilingual contextPairs from cached prior cues and respects dynamic contextSize=0 updates', async () => {
+    const cues = buildCues();
+    const calls: Array<{
+      items: readonly string[];
+      contextLines: readonly string[];
+      contextPairs: readonly BilingualContextPair[] | undefined;
+    }> = [];
+
+    const translateBatch = vi.fn(
+      async (
+        items: readonly string[],
+        contextLines: readonly string[],
+        _signal: AbortSignal,
+        contextPairs?: readonly BilingualContextPair[],
+      ) => {
+        calls.push({ items, contextLines, contextPairs });
+        return items.map((s) => `VI:${s}`);
+      },
+    );
+
+    const scheduler = createLookaheadScheduler({
+      translateBatch,
+      lookaheadSeconds: 16,
+      batchSize: 4,
+      contextSize: 4,
+    });
+
+    scheduler.setCues(cues);
+    await vi.waitFor(() => {
+      expect(scheduler.updatePlaybackTime(1)?.isTranslated).toBe(true);
+    });
+
+    expect(calls).toHaveLength(1);
+    scheduler.updatePlaybackTime(16);
+    await vi.waitFor(() => {
+      expect(calls.length).toBeGreaterThanOrEqual(2);
+    });
+
+    expect(calls[1]?.contextLines).toEqual(['Line 0', 'Line 1', 'Line 2', 'Line 3']);
+    expect(calls[1]?.contextPairs).toEqual([
+      { original: 'Line 0', translated: 'VI:Line 0' },
+      { original: 'Line 1', translated: 'VI:Line 1' },
+      { original: 'Line 2', translated: 'VI:Line 2' },
+      { original: 'Line 3', translated: 'VI:Line 3' },
+    ]);
+
+    scheduler.updateConfig({ contextSize: 0 });
+    scheduler.updatePlaybackTime(36);
+    await vi.waitFor(() => {
+      expect(calls.length).toBeGreaterThanOrEqual(3);
+    });
+    expect(calls[2]?.contextLines).toEqual([]);
+    expect(calls[2]?.contextPairs).toEqual([]);
+  });
+
+  it('schedules around currentTimeSec when setCues is called mid-video and clears cache when given empty cues', async () => {
+    const cues = buildCues();
+    const calls: string[][] = [];
+    const translateBatch = vi.fn(async (items: readonly string[]) => {
+      calls.push([...items]);
+      return items.map((s) => `VI:${s}`);
+    });
+
+    const scheduler = createLookaheadScheduler({
+      translateBatch,
+      lookaheadSeconds: 30,
+      batchSize: 4,
+    });
+
+    // Video is already playing at 45s (Line 9: 45..49s) when subtitles are discovered
+    scheduler.setCues(cues, 45);
+    await vi.waitFor(() => {
+      expect(calls).toHaveLength(1);
+    });
+    expect(calls[0]).toEqual(['Line 9', 'Line 10', 'Line 11']);
+    expect(scheduler.updatePlaybackTime(46)?.translatedText).toBe('VI:Line 9');
+
+    // Empty cue list on SPA navigation clears prior cached translations
+    scheduler.setCues([]);
+    expect(scheduler.updatePlaybackTime(46)).toBeNull();
+  });
+
+  it('applies exponential error backoff to prevent 4Hz retry storms and resets immediately on seek/clear/success', async () => {
+    let now = 10_000;
+    let shouldFail = true;
+    const onError = vi.fn();
+    const translateBatch = vi.fn(async (items: readonly string[]) => {
+      if (shouldFail) {
+        throw new Error('[SubPulse:OpenAICompat] HTTP 404');
+      }
+      return items.map((s) => `VI:${s}`);
+    });
+
+    const scheduler = createLookaheadScheduler({
+      translateBatch,
+      lookaheadSeconds: 15,
+      batchSize: 4,
+      nowMs: () => now,
+      baseErrorBackoffMs: 2000,
+      onError,
+    });
+
+    scheduler.setCues(buildCues(), 1);
+    await vi.waitFor(() => {
+      expect(onError).toHaveBeenCalledTimes(1);
+    });
+    expect(translateBatch).toHaveBeenCalledTimes(1);
+
+    // Simulated 4Hz video timeupdate events within the 2000ms cooldown window must NOT re-trigger requests
+    now = 10_250;
+    scheduler.updatePlaybackTime(1.25);
+    now = 10_500;
+    scheduler.updatePlaybackTime(1.5);
+    now = 11_000;
+    scheduler.updatePlaybackTime(2.0);
+    await Promise.resolve();
+    expect(translateBatch).toHaveBeenCalledTimes(1);
+
+    // Past 2000ms -> second attempt fires; on second consecutive error cooldown doubles to 4000ms
+    now = 12_000;
+    scheduler.updatePlaybackTime(2.5);
+    await vi.waitFor(() => {
+      expect(onError).toHaveBeenCalledTimes(2);
+    });
+    expect(translateBatch).toHaveBeenCalledTimes(2);
+
+    now = 15_500; // < 12000 + 4000
+    scheduler.updatePlaybackTime(3.0);
+    await Promise.resolve();
+    expect(translateBatch).toHaveBeenCalledTimes(2);
+
+    // onSeek or clearTranslations clears error cooldown immediately
+    shouldFail = false;
+    scheduler.onSeek(10);
+    await vi.waitFor(() => {
+      expect(translateBatch).toHaveBeenCalledTimes(3);
+      expect(scheduler.updatePlaybackTime(11)?.isTranslated).toBe(true);
+    });
+
+    // Clear after recovery runs immediately without cooldown
+    scheduler.clearTranslations();
+    await vi.waitFor(() => {
+      expect(translateBatch).toHaveBeenCalledTimes(4);
+    });
+  });
+
+  it('caps batch size by maxBatchChars while always accepting at least one oversized cue', async () => {
+    const cues: SubtitleCue[] = [
+      { startSec: 0, endSec: 3, text: 'Short 1' }, // 7 chars
+      { startSec: 4, endSec: 7, text: 'Short 2' }, // 7 chars -> total 14 <= 15
+      { startSec: 8, endSec: 11, text: 'Third line pushes past limit' }, // 28 chars -> would exceed 15
+      { startSec: 12, endSec: 15, text: 'Fourth' },
+    ];
+    const batches: string[][] = [];
+    const translateBatch = vi.fn(async (items: readonly string[]) => {
+      batches.push([...items]);
+      return items.map((s) => `VI:${s}`);
+    });
+
+    const scheduler = createLookaheadScheduler({
+      translateBatch,
+      lookaheadSeconds: 30,
+      batchSize: 8,
+      maxBatchChars: 15,
+      contextSize: 1,
+    });
+
+    scheduler.setCues(cues, 0);
+    await vi.waitFor(() => {
+      expect(batches.length).toBeGreaterThanOrEqual(1);
+    });
+    expect(batches[0]).toEqual(['Short 1', 'Short 2']);
+
+    // Next update picks up the oversized single cue alone even though > maxBatchChars
+    scheduler.updatePlaybackTime(8);
+    await vi.waitFor(() => {
+      expect(batches.length).toBeGreaterThanOrEqual(2);
+    });
+    expect(batches[1]).toEqual(['Third line pushes past limit']);
+
+    scheduler.updatePlaybackTime(12);
+    await vi.waitFor(() => {
+      expect(batches.length).toBeGreaterThanOrEqual(3);
+    });
+    expect(batches[2]).toEqual(['Fourth']);
+  });
+
+  it('pipelining runs up to 2 concurrent batches when contextSize === 0 and keeps 1 when contextSize > 0', async () => {
+    const cues: SubtitleCue[] = Array.from({ length: 6 }, (_, i) => ({
+      startSec: i * 4,
+      endSec: i * 4 + 3,
+      text: `Cue ${i}`,
+    }));
+
+    const deferreds: Array<ReturnType<typeof makeDeferred<string[]>>> = [];
+    let activeNow = 0;
+    let peakActive = 0;
+
+    const translateBatch = vi.fn((items: readonly string[]) => {
+      activeNow += 1;
+      peakActive = Math.max(peakActive, activeNow);
+      const d = makeDeferred<string[]>();
+      deferreds.push(d);
+      return d.promise.finally(() => {
+        activeNow -= 1;
+      });
+    });
+
+    const scheduler = createLookaheadScheduler({
+      translateBatch,
+      lookaheadSeconds: 30,
+      batchSize: 2,
+      contextSize: 0,
+    });
+
+    scheduler.setCues(cues, 0);
+    expect(translateBatch).toHaveBeenCalledTimes(2);
+    expect(peakActive).toBe(2);
+
+    // Resolving batch 0 triggers batch 2 (remaining cues in lookahead window)
+    deferreds[0]?.resolve(['VI:Cue 0', 'VI:Cue 1']);
+    await vi.waitFor(() => {
+      expect(translateBatch).toHaveBeenCalledTimes(3);
+    });
+    deferreds[1]?.resolve(['VI:Cue 2', 'VI:Cue 3']);
+    deferreds[2]?.resolve(['VI:Cue 4', 'VI:Cue 5']);
+
+    await vi.waitFor(() => {
+      expect(scheduler.updatePlaybackTime(20)?.translatedText).toBe('VI:Cue 5');
+    });
+
+    // When contextSize > 0, concurrency stays strictly at 1
+    let seqActive = 0;
+    let seqPeak = 0;
+    const seqDeferreds: Array<ReturnType<typeof makeDeferred<string[]>>> = [];
+    const seqScheduler = createLookaheadScheduler({
+      translateBatch: vi.fn(() => {
+        seqActive += 1;
+        seqPeak = Math.max(seqPeak, seqActive);
+        const d = makeDeferred<string[]>();
+        seqDeferreds.push(d);
+        return d.promise.finally(() => {
+          seqActive -= 1;
+        });
+      }),
+      lookaheadSeconds: 30,
+      batchSize: 2,
+      contextSize: 2,
+    });
+    seqScheduler.setCues(cues, 0);
+    expect(seqDeferreds).toHaveLength(1);
+    expect(seqPeak).toBe(1);
+    seqDeferreds[0]?.resolve(['VI:Cue 0', 'VI:Cue 1']);
+  });
+
+  it('honors retryAfterMs on thrown errors up to 60000ms cap', async () => {
+    let now = 10_000;
+    let nextRetryAfterMs = 7500;
+    const onError = vi.fn();
+    const translateBatch = vi.fn(async () => {
+      const err = Object.assign(new Error('[SubPulse:GeminiFlash] HTTP 429'), {
+        retryAfterMs: nextRetryAfterMs,
+      });
+      throw err;
+    });
+
+    const scheduler = createLookaheadScheduler({
+      translateBatch,
+      lookaheadSeconds: 15,
+      batchSize: 4,
+      nowMs: () => now,
+      baseErrorBackoffMs: 2000,
+      onError,
+    });
+
+    scheduler.setCues(buildCues(), 1);
+    await vi.waitFor(() => {
+      expect(onError).toHaveBeenCalledTimes(1);
+    });
+
+    // At +5000ms (> base 2000ms, < retryAfterMs 7500ms) -> still blocked
+    now = 15_000;
+    scheduler.updatePlaybackTime(1.5);
+    await Promise.resolve();
+    expect(translateBatch).toHaveBeenCalledTimes(1);
+
+    // At +7500ms -> allowed again; next error uses 120_000ms which caps at 60_000ms
+    nextRetryAfterMs = 120_000;
+    now = 17_500;
+    scheduler.updatePlaybackTime(2.0);
+    await vi.waitFor(() => {
+      expect(onError).toHaveBeenCalledTimes(2);
+    });
+    expect(translateBatch).toHaveBeenCalledTimes(2);
+
+    now = 17_500 + 59_000;
+    scheduler.updatePlaybackTime(2.25);
+    await Promise.resolve();
+    expect(translateBatch).toHaveBeenCalledTimes(2);
+
+    now = 17_500 + 60_000;
+    scheduler.updatePlaybackTime(2.5);
+    await vi.waitFor(() => {
+      expect(translateBatch).toHaveBeenCalledTimes(3);
+    });
+  });
+});

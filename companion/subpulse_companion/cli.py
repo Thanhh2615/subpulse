@@ -1,0 +1,69 @@
+import argparse
+import asyncio
+import os
+from pathlib import Path
+import secrets
+
+from .engine import FasterWhisperEngine
+from .server import start_companion_server
+
+
+def _default_token_path() -> Path:
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        return Path(local_app_data) / "SubPulse" / "companion_token.txt"
+    return Path.home() / ".config" / "subpulse" / "companion_token.txt"
+
+
+def load_or_create_token(explicit_token: str = "") -> str:
+    if explicit_token.strip():
+        return explicit_token.strip()
+    token_path = _default_token_path()
+    if token_path.exists():
+        existing = token_path.read_text(encoding="utf-8").strip()
+        if existing:
+            return existing
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    generated = secrets.token_hex(24)
+    token_path.write_text(generated, encoding="utf-8")
+    return generated
+
+
+async def _run_forever(
+    *, host: str, port: int, token: str, model: str, device: str
+) -> None:
+    engine = FasterWhisperEngine(model_name=model, device=device)
+    handle = await start_companion_server(
+        host=host, port=port, token=token, engine=engine
+    )
+    print(f"[SubPulse:Companion] Listening on ws://{handle.host}:{handle.port}/ws/stream")
+    print(f"[SubPulse:Companion] Token file: {_default_token_path()}")
+    print(f"[SubPulse:Companion] Auth token: {token}")
+    try:
+        await handle.server.serve_forever()
+    finally:
+        await handle.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="SubPulse Local Whisper Companion")
+    parser.add_argument("--host", default="127.0.0.1", choices=["127.0.0.1", "localhost"])
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--model", default="small")
+    parser.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
+    parser.add_argument("--token", default="")
+    args = parser.parse_args()
+
+    token = load_or_create_token(args.token)
+    try:
+        asyncio.run(
+            _run_forever(
+                host=args.host,
+                port=args.port,
+                token=token,
+                model=args.model,
+                device=args.device,
+            )
+        )
+    except KeyboardInterrupt:
+        print("[SubPulse:Companion] Shutdown requested")

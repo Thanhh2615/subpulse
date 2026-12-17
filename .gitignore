@@ -1,0 +1,15 @@
+node_modules/
+extension/dist/
+companion/.venv/
+companion/.venv-whisper/
+companion/.pytest_cache/
+__pycache__/
+.pytest_cache/
+*.pyc
+.env
+.env.*
+*.log
+*.zip
+release/
+.DS_Store
+Thumbs.db

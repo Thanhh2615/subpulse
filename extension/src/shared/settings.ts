@@ -1,0 +1,387 @@
+import type {
+  ApiKeysConfig,
+  AudioProviderId,
+  ContentSettingsSnapshot,
+  HudBackdrop,
+  PromptPresetId,
+  SubPulseSettings,
+  TextTranslatorId,
+  TranslationMode,
+  UiTheme,
+} from './types';
+
+export const SETTINGS_STORAGE_KEY = 'subpulse_settings_v1';
+
+const VALID_MODES: readonly TranslationMode[] = ['auto', 'subtitles', 'audio'];
+const VALID_AUDIO_PROVIDERS: readonly AudioProviderId[] = [
+  'gemini-live',
+  'gemini-audio-vad',
+  'deepgram-live',
+  'groq-whisper',
+  'openai-whisper',
+  'local-companion',
+];
+const RETIRED_GEMINI_LIVE_MODELS = new Set<string>([
+  'gemini-2.0-flash-live-001',
+  'gemini-2.0-flash-exp',
+  'gemini-2.5-flash-preview-native-audio-dialog',
+]);
+const VALID_TEXT_TRANSLATORS: readonly TextTranslatorId[] = [
+  'google-free',
+  'gemini-flash',
+  'openai-compatible',
+];
+const VALID_BACKDROPS: readonly HudBackdrop[] = ['glass', 'cinema', 'solid'];
+const VALID_THEMES: readonly UiTheme[] = ['system', 'light', 'dark'];
+const VALID_PROMPT_PRESETS: readonly PromptPresetId[] = [
+  'cinema',
+  'anime',
+  'historical',
+  'tech',
+  'literal',
+  'custom',
+];
+
+export const DEFAULT_KEYS: ApiKeysConfig = {
+  geminiApiKey: '',
+  deepgramApiKey: '',
+  groqApiKey: '',
+  openaiApiKey: '',
+  openaiCompatibleBaseUrl: 'https://api.groq.com/openai/v1',
+  openaiCompatibleApiKey: '',
+  openaiCompatibleModel: 'llama-3.1-8b-instant',
+  localToken: '',
+};
+
+export const DEFAULT_SETTINGS: SubPulseSettings = {
+  enabled: true,
+  mode: 'auto',
+  sourceLang: 'auto',
+  targetLang: 'vi',
+  audioProvider: 'gemini-live',
+  textTranslator: 'google-free',
+  bilingual: true,
+  hideNativeCaptions: true,
+  hudVisible: true,
+  hudLocked: false,
+  hudBackdrop: 'glass',
+  fontSizePx: 22,
+  hudOpacity: 0.78,
+  hudAutoFadeMs: 2500,
+  hudPosYPercent: 84,
+  vadPauseMs: 320,
+  vadMaxSegmentMs: 2400,
+  lookaheadSeconds: 30,
+  backpressureMax: 2,
+  muteTabAudio: false,
+  uiTheme: 'dark',
+  localHost: '127.0.0.1',
+  localPort: 8765,
+  geminiLiveModel: 'gemini-2.5-flash-native-audio-preview-12-2025',
+  geminiFlashModel: 'gemini-2.5-flash',
+  groqWhisperModel: 'whisper-large-v3-turbo',
+  openaiWhisperModel: 'whisper-1',
+  localWhisperModel: 'small',
+  promptPreset: 'cinema',
+  customSystemPrompt: '',
+  glossaryText: '',
+  autoPageContext: true,
+  contextWindowSize: 4,
+  keys: DEFAULT_KEYS,
+};
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function pickUnion<T extends string>(
+  value: unknown,
+  allowed: readonly T[],
+  fallback: T,
+): T {
+  return typeof value === 'string' && (allowed as readonly string[]).includes(value)
+    ? (value as T)
+    : fallback;
+}
+
+export function coerceNumber(
+  value: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+  integer = false,
+): number {
+  if (typeof value === 'string' && value.trim() === '') {
+    return fallback;
+  }
+  if (typeof value === 'boolean' || value === null || value === undefined) {
+    return fallback;
+  }
+  const num = Number(value);
+  if (!Number.isFinite(num)) {
+    return fallback;
+  }
+  const bounded = Math.min(max, Math.max(min, num));
+  return integer ? Math.round(bounded) : Math.round(bounded * 100) / 100;
+}
+
+function coerceString(value: unknown, fallback: string, maxLen = 512): string {
+  if (typeof value !== 'string') {
+    return fallback;
+  }
+  return value.trim().slice(0, maxLen);
+}
+
+export function stripAsciiControlChars(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    const keep = code === 9 || code === 10 || (code >= 32 && code !== 127);
+    if (keep) {
+      out += text[i];
+    }
+  }
+  return out;
+}
+
+export function coerceMultilineText(
+  value: unknown,
+  fallback: string,
+  maxLen: number,
+): string {
+  if (typeof value !== 'string') {
+    return fallback;
+  }
+  const normalized = value.replace(/\r\n?/g, '\n');
+  return stripAsciiControlChars(normalized).trim().slice(0, maxLen);
+}
+
+function coerceBoolean(value: unknown, fallback: boolean): boolean {
+  if (typeof value === 'boolean') {
+    return value;
+  }
+  if (value === 'true') {
+    return true;
+  }
+  if (value === 'false') {
+    return false;
+  }
+  return fallback;
+}
+
+function sanitizeLocalHost(value: unknown): string {
+  const trimmed = coerceString(value, DEFAULT_SETTINGS.localHost, 64).toLowerCase();
+  return trimmed === '127.0.0.1' || trimmed === 'localhost'
+    ? trimmed
+    : DEFAULT_SETTINGS.localHost;
+}
+
+function sanitizeKeys(raw: unknown): ApiKeysConfig {
+  const obj = isRecord(raw) ? raw : {};
+  return {
+    geminiApiKey: coerceString(obj.geminiApiKey, DEFAULT_KEYS.geminiApiKey, 256),
+    deepgramApiKey: coerceString(obj.deepgramApiKey, DEFAULT_KEYS.deepgramApiKey, 256),
+    groqApiKey: coerceString(obj.groqApiKey, DEFAULT_KEYS.groqApiKey, 256),
+    openaiApiKey: coerceString(obj.openaiApiKey, DEFAULT_KEYS.openaiApiKey, 256),
+    openaiCompatibleBaseUrl: coerceString(
+      obj.openaiCompatibleBaseUrl,
+      DEFAULT_KEYS.openaiCompatibleBaseUrl,
+      512,
+    ),
+    openaiCompatibleApiKey: coerceString(
+      obj.openaiCompatibleApiKey,
+      DEFAULT_KEYS.openaiCompatibleApiKey,
+      256,
+    ),
+    openaiCompatibleModel: coerceString(
+      obj.openaiCompatibleModel,
+      DEFAULT_KEYS.openaiCompatibleModel,
+      128,
+    ),
+    localToken: coerceString(obj.localToken, DEFAULT_KEYS.localToken, 256),
+  };
+}
+
+export function sanitizeSettings(raw: unknown): SubPulseSettings {
+  if (!isRecord(raw)) {
+    return { ...DEFAULT_SETTINGS, keys: { ...DEFAULT_KEYS } };
+  }
+
+  return {
+    enabled: coerceBoolean(raw.enabled, DEFAULT_SETTINGS.enabled),
+    mode: pickUnion(raw.mode, VALID_MODES, DEFAULT_SETTINGS.mode),
+    sourceLang: coerceString(raw.sourceLang, DEFAULT_SETTINGS.sourceLang, 16) || 'auto',
+    targetLang: coerceString(raw.targetLang, DEFAULT_SETTINGS.targetLang, 16) || 'vi',
+    audioProvider: pickUnion(
+      raw.audioProvider,
+      VALID_AUDIO_PROVIDERS,
+      DEFAULT_SETTINGS.audioProvider,
+    ),
+    textTranslator: pickUnion(
+      raw.textTranslator,
+      VALID_TEXT_TRANSLATORS,
+      DEFAULT_SETTINGS.textTranslator,
+    ),
+    bilingual: coerceBoolean(raw.bilingual, DEFAULT_SETTINGS.bilingual),
+    hideNativeCaptions: coerceBoolean(
+      raw.hideNativeCaptions,
+      DEFAULT_SETTINGS.hideNativeCaptions,
+    ),
+    hudVisible: coerceBoolean(raw.hudVisible, DEFAULT_SETTINGS.hudVisible),
+    hudLocked: coerceBoolean(raw.hudLocked, DEFAULT_SETTINGS.hudLocked),
+    hudBackdrop: pickUnion(raw.hudBackdrop, VALID_BACKDROPS, DEFAULT_SETTINGS.hudBackdrop),
+    fontSizePx: coerceNumber(raw.fontSizePx, DEFAULT_SETTINGS.fontSizePx, 14, 42, true),
+    hudOpacity: coerceNumber(raw.hudOpacity, DEFAULT_SETTINGS.hudOpacity, 0.2, 1.0),
+    hudAutoFadeMs: coerceNumber(
+      raw.hudAutoFadeMs,
+      DEFAULT_SETTINGS.hudAutoFadeMs,
+      800,
+      8000,
+      true,
+    ),
+    hudPosYPercent: coerceNumber(raw.hudPosYPercent, DEFAULT_SETTINGS.hudPosYPercent, 4, 92, true),
+    vadPauseMs: coerceNumber(raw.vadPauseMs, DEFAULT_SETTINGS.vadPauseMs, 180, 1200, true),
+    vadMaxSegmentMs: coerceNumber(
+      raw.vadMaxSegmentMs,
+      DEFAULT_SETTINGS.vadMaxSegmentMs,
+      1200,
+      4500,
+      true,
+    ),
+    lookaheadSeconds: coerceNumber(
+      raw.lookaheadSeconds,
+      DEFAULT_SETTINGS.lookaheadSeconds,
+      10,
+      60,
+      true,
+    ),
+    backpressureMax: coerceNumber(
+      raw.backpressureMax,
+      DEFAULT_SETTINGS.backpressureMax,
+      1,
+      4,
+      true,
+    ),
+    muteTabAudio: coerceBoolean(raw.muteTabAudio, DEFAULT_SETTINGS.muteTabAudio),
+    uiTheme: pickUnion(raw.uiTheme, VALID_THEMES, DEFAULT_SETTINGS.uiTheme),
+    localHost: sanitizeLocalHost(raw.localHost),
+    localPort: coerceNumber(raw.localPort, DEFAULT_SETTINGS.localPort, 1024, 65535, true),
+    geminiLiveModel: (() => {
+      const rawModel = coerceString(
+        raw.geminiLiveModel,
+        DEFAULT_SETTINGS.geminiLiveModel,
+        128,
+      );
+      if (!rawModel || RETIRED_GEMINI_LIVE_MODELS.has(rawModel)) {
+        return DEFAULT_SETTINGS.geminiLiveModel;
+      }
+      return rawModel;
+    })(),
+    geminiFlashModel:
+      coerceString(raw.geminiFlashModel, DEFAULT_SETTINGS.geminiFlashModel, 128) ||
+      DEFAULT_SETTINGS.geminiFlashModel,
+    groqWhisperModel:
+      coerceString(raw.groqWhisperModel, DEFAULT_SETTINGS.groqWhisperModel, 128) ||
+      DEFAULT_SETTINGS.groqWhisperModel,
+    openaiWhisperModel:
+      coerceString(raw.openaiWhisperModel, DEFAULT_SETTINGS.openaiWhisperModel, 128) ||
+      DEFAULT_SETTINGS.openaiWhisperModel,
+    localWhisperModel:
+      coerceString(raw.localWhisperModel, DEFAULT_SETTINGS.localWhisperModel, 128) ||
+      DEFAULT_SETTINGS.localWhisperModel,
+    promptPreset: pickUnion(
+      raw.promptPreset,
+      VALID_PROMPT_PRESETS,
+      DEFAULT_SETTINGS.promptPreset,
+    ),
+    customSystemPrompt: coerceMultilineText(raw.customSystemPrompt, '', 1200),
+    glossaryText: coerceMultilineText(raw.glossaryText, '', 2000),
+    autoPageContext: coerceBoolean(
+      raw.autoPageContext,
+      DEFAULT_SETTINGS.autoPageContext,
+    ),
+    contextWindowSize: coerceNumber(
+      raw.contextWindowSize,
+      DEFAULT_SETTINGS.contextWindowSize,
+      0,
+      8,
+      true,
+    ),
+    keys: sanitizeKeys(raw.keys),
+  };
+}
+
+export type TranslationCacheKeyFields = Pick<
+  SubPulseSettings,
+  | 'sourceLang'
+  | 'targetLang'
+  | 'textTranslator'
+  | 'promptPreset'
+  | 'customSystemPrompt'
+  | 'glossaryText'
+  | 'autoPageContext'
+  | 'contextWindowSize'
+>;
+
+export function shouldInvalidateTranslationCache(
+  prev: TranslationCacheKeyFields,
+  next: TranslationCacheKeyFields,
+): boolean {
+  return (
+    prev.sourceLang !== next.sourceLang ||
+    prev.targetLang !== next.targetLang ||
+    prev.textTranslator !== next.textTranslator ||
+    prev.promptPreset !== next.promptPreset ||
+    prev.customSystemPrompt !== next.customSystemPrompt ||
+    prev.glossaryText !== next.glossaryText ||
+    prev.autoPageContext !== next.autoPageContext ||
+    prev.contextWindowSize !== next.contextWindowSize
+  );
+}
+
+export function hasConfiguredAudioKey(settings: SubPulseSettings): boolean {
+  switch (settings.audioProvider) {
+    case 'gemini-live':
+    case 'gemini-audio-vad':
+      return settings.keys.geminiApiKey.length > 0;
+    case 'deepgram-live':
+      return settings.keys.deepgramApiKey.length > 0;
+    case 'groq-whisper':
+      return settings.keys.groqApiKey.length > 0;
+    case 'openai-whisper':
+      return settings.keys.openaiApiKey.length > 0;
+    case 'local-companion':
+      return settings.keys.localToken.length > 0;
+  }
+}
+
+export function toContentSettingsSnapshot(
+  settings: SubPulseSettings,
+): ContentSettingsSnapshot {
+  const { keys: _omitted, ...publicSettings } = settings;
+  return {
+    settings: publicSettings,
+    configuredAudioKey: hasConfiguredAudioKey(settings),
+  };
+}
+
+export async function loadSettings(): Promise<SubPulseSettings> {
+  const stored = await chrome.storage.local.get(SETTINGS_STORAGE_KEY);
+  return sanitizeSettings(stored[SETTINGS_STORAGE_KEY]);
+}
+
+export async function saveSettings(
+  patch: Partial<SubPulseSettings> & { keys?: Partial<ApiKeysConfig> },
+): Promise<SubPulseSettings> {
+  const current = await loadSettings();
+  const merged = sanitizeSettings({
+    ...current,
+    ...patch,
+    keys: {
+      ...current.keys,
+      ...(patch.keys ?? {}),
+    },
+  });
+  await chrome.storage.local.set({ [SETTINGS_STORAGE_KEY]: merged });
+  return merged;
+}

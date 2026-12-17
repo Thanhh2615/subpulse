@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SubPulse Cinema HUD Test Harness</title>
+    <style>
+      body {
+        margin: 0;
+        padding: 24px;
+        background: #0b0d12;
+        color: #f3f4f6;
+        font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+      }
+      .wrap {
+        max-width: 920px;
+        margin: 0 auto;
+        display: grid;
+        gap: 20px;
+      }
+      .card {
+        background: #121620;
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        border-radius: 12px;
+        padding: 16px;
+      }
+      h1, h2 {
+        margin: 0 0 10px;
+        font-size: 16px;
+      }
+      p {
+        margin: 0 0 12px;
+        color: #94a3b8;
+        font-size: 13px;
+      }
+      video, iframe {
+        width: 100%;
+        height: 320px;
+        background: #000;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 8px;
+      }
+      .actions {
+        margin-top: 10px;
+        display: flex;
+        gap: 10px;
+      }
+      button {
+        height: 34px;
+        padding: 0 14px;
+        border-radius: 7px;
+        border: 1px solid rgba(52, 211, 153, 0.35);
+        background: #34d399;
+        color: #062118;
+        font-weight: 600;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="wrap">
+      <section class="card">
+        <h1>1. Main Frame HTML5 Player + Soft WebVTT Lookahead (0ms)</h1>
+        <p>Use this player to verify passive WebVTT parsing, lookahead cue scheduling, and Cinema HUD rendering.</p>
+        <div id="main-player-wrap">
+          <video id="main-video" controls playsinline muted loop></video>
+        </div>
+        <div class="actions">
+          <button id="play-main" type="button">Play Main Video</button>
+          <button id="fs-main" type="button">Fullscreen Main Player</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>2. Nested Iframe Player (Obscure Streaming Site & Fullscreen Handoff Simulation)</h2>
+        <p>Press Fullscreen inside the iframe below to test Service Worker FrameArbiter transferring the SubPulse HUD cleanly into the fullscreen container.</p>
+        <iframe src="./iframe-player.html" allowfullscreen allow="fullscreen"></iframe>
+      </section>
+    </main>
+
+    <script>
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 360;
+      const ctx = canvas.getContext('2d');
+      let frame = 0;
+      setInterval(() => {
+        frame += 1;
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = '#34d399';
+        ctx.font = 'bold 28px monospace';
+        ctx.fillText('SubPulse Cinema Test #' + frame, 48, 175);
+      }, 100);
+
+      const video = document.getElementById('main-video');
+      video.srcObject = canvas.captureStream(15);
+
+      const vtt = [
+        'WEBVTT',
+        '',
+        '00:00.500 --> 00:04.500',
+        'Welcome to the orbital research station.',
+        '',
+        '00:05.000 --> 00:09.500',
+        'Please lock the airlock before depressurizing the bay.',
+        '',
+        '00:10.000 --> 00:15.000',
+        'All telemetry channels are reporting zero latency.',
+      ].join('\n');
+
+      const track = document.createElement('track');
+      track.kind = 'subtitles';
+      track.label = 'English Demo';
+      track.srclang = 'en';
+      track.default = true;
+      track.src = URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }));
+      video.appendChild(track);
+
+      document.getElementById('play-main').addEventListener('click', () => {
+        video.play().catch(() => {});
+      });
+      document.getElementById('fs-main').addEventListener('click', () => {
+        document.getElementById('main-player-wrap').requestFullscreen?.().catch(() => {});
+      });
+    </script>
+  </body>
+</html>

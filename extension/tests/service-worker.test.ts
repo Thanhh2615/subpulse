@@ -1,0 +1,541 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createBackgroundController } from '../src/background/controller';
+import { createMemoryTranslationCache } from '../src/background/translation-cache';
+import { TranslatorHttpError } from '../src/providers/text-translator';
+import { DEFAULT_SETTINGS } from '../src/shared/settings';
+import type { SubPulseSettings } from '../src/shared/types';
+
+describe('createBackgroundController', () => {
+  it('switches HUD ownership between top frame and fullscreen iframe and cleans up on tab close', async () => {
+    const sentToFrames: Array<{ tabId: number; frameId: number; message: unknown }> = [];
+    const stoppedTabs: number[] = [];
+
+    const configuredSettings = {
+      ...DEFAULT_SETTINGS,
+      keys: { ...DEFAULT_SETTINGS.keys, geminiApiKey: 'gm-test-key' },
+    };
+    const controller = createBackgroundController({
+      loadSettings: async () => configuredSettings,
+      saveSettings: async () => configuredSettings,
+      sendToFrame: async (tabId, frameId, message) => {
+        sentToFrames.push({ tabId, frameId, message });
+      },
+      sendToTabAll: async () => {},
+      getMediaStreamId: async () => 'stream-abc',
+      ensureOffscreenDocument: async () => {},
+      startOffscreenCapture: async () => ({ ok: true }),
+      stopOffscreenCapture: async () => {
+        stoppedTabs.push(1);
+      },
+      updateOffscreenSettings: async () => {},
+      setBadge: async () => {},
+      translateBatch: async (items) => items.map((s) => `VI:${s}`),
+    });
+
+    await controller.handleFrameReport(5, 0, {
+      hasVideo: true,
+      isPlaying: true,
+      isFullscreen: false,
+      hasSubtitles: false,
+    });
+    expect(sentToFrames[sentToFrames.length - 1]).toEqual({
+      tabId: 5,
+      frameId: 0,
+      message: { type: 'HUD_SET_ACTIVE', active: true },
+    });
+
+    // Cross-origin iframe 9 enters fullscreen -> frame 0 deactivated, frame 9 activated
+    sentToFrames.length = 0;
+    await controller.handleFrameReport(5, 9, {
+      hasVideo: true,
+      isPlaying: true,
+      isFullscreen: true,
+      hasSubtitles: false,
+    });
+
+    expect(sentToFrames).toContainEqual({
+      tabId: 5,
+      frameId: 0,
+      message: { type: 'HUD_SET_ACTIVE', active: false },
+    });
+    expect(sentToFrames).toContainEqual({
+      tabId: 5,
+      frameId: 9,
+      message: { type: 'HUD_SET_ACTIVE', active: true },
+    });
+
+    const translateResp = await controller.handleTranslateBatch({
+      type: 'TRANSLATE_BATCH',
+      items: ['Watch out'],
+      contextLines: [],
+      sourceLang: 'en',
+      targetLang: 'vi',
+    });
+    expect(translateResp).toEqual({ ok: true, translations: ['VI:Watch out'] });
+
+    // Start capture for tab 5, then close tab 5 -> offscreen capture stops
+    const started = await controller.handleStartCapture(5);
+    expect(started.capturing).toBe(true);
+
+    await controller.handleTabRemoved(5);
+    expect(stoppedTabs).toHaveLength(1);
+  });
+
+  it('rejects capture cleanly with AUTH_REQUIRED message when cloud key is missing', async () => {
+    const controller = createBackgroundController({
+      loadSettings: async () => ({
+        ...DEFAULT_SETTINGS,
+        audioProvider: 'gemini-live',
+      }),
+      saveSettings: async () => DEFAULT_SETTINGS,
+      sendToFrame: vi.fn(async () => {}),
+      sendToTabAll: vi.fn(async () => {}),
+      getMediaStreamId: vi.fn(async () => 'stream-x'),
+      ensureOffscreenDocument: vi.fn(async () => {}),
+      startOffscreenCapture: vi.fn(async () => ({ ok: true })),
+      stopOffscreenCapture: vi.fn(async () => {}),
+      updateOffscreenSettings: vi.fn(async () => {}),
+      setBadge: vi.fn(async () => {}),
+      translateBatch: vi.fn(async () => []),
+    });
+
+    const status = await controller.handleStartCapture(8);
+    expect(status.capturing).toBe(false);
+    expect(status.telemetryMode).toBe('AUTH_REQUIRED');
+    expect(status.lastError).toBeTruthy();
+  });
+
+  it('does not mark tab as capturing when offscreen start fails with transport error', async () => {
+    const configured = {
+      ...DEFAULT_SETTINGS,
+      keys: { ...DEFAULT_SETTINGS.keys, geminiApiKey: 'gm-test-key' },
+    };
+    const controller = createBackgroundController({
+      loadSettings: async () => configured,
+      saveSettings: async () => configured,
+      sendToFrame: vi.fn(async () => {}),
+      sendToTabAll: vi.fn(async () => {}),
+      getMediaStreamId: vi.fn(async () => 'stream-x'),
+      ensureOffscreenDocument: vi.fn(async () => {}),
+      startOffscreenCapture: vi.fn(async () => ({
+        ok: false,
+        code: 'CONNECTION_ERROR' as const,
+        error: 'WebSocket handshake failed',
+      })),
+      stopOffscreenCapture: vi.fn(async () => {}),
+      updateOffscreenSettings: vi.fn(async () => {}),
+      setBadge: vi.fn(async () => {}),
+      translateBatch: vi.fn(async () => []),
+    });
+
+    const status = await controller.handleStartCapture(9);
+    expect(status.capturing).toBe(false);
+    expect(status.telemetryMode).toBe('RECONNECTING');
+    expect(status.lastError).toBe('WebSocket handshake failed');
+  });
+
+  it('merges cross-origin iframe placeholder pageContext with tab title for Tier 0 batch translation and Live Audio capture', async () => {
+    const translateSpy = vi.fn(async (items: readonly string[]) =>
+      items.map((s) => `VI:${s}`),
+    );
+    const startOffscreenSpy = vi.fn(async () => ({ ok: true }));
+    const updateOffscreenSpy = vi.fn(async () => {});
+
+    let stored = {
+      ...DEFAULT_SETTINGS,
+      keys: { ...DEFAULT_SETTINGS.keys, geminiApiKey: 'gm-test-key' },
+    };
+
+    const controller = createBackgroundController({
+      loadSettings: async () => stored,
+      saveSettings: async (patch) => {
+        stored = { ...stored, ...patch };
+        return stored;
+      },
+      sendToFrame: vi.fn(async () => {}),
+      sendToTabAll: vi.fn(async () => {}),
+      getMediaStreamId: async () => 'stream-iframe',
+      ensureOffscreenDocument: async () => {},
+      startOffscreenCapture: startOffscreenSpy,
+      stopOffscreenCapture: vi.fn(async () => {}),
+      updateOffscreenSettings: updateOffscreenSpy,
+      setBadge: vi.fn(async () => {}),
+      translateBatch: translateSpy,
+      getTabPageContext: async () => ({
+        title: 'Phàm Nhân Tu Tiên Tập 12 - YouTube',
+      }),
+    });
+
+    await controller.handleFrameReport(
+      21,
+      9,
+      {
+        hasVideo: true,
+        isPlaying: true,
+        isFullscreen: true,
+        hasSubtitles: true,
+      },
+      { title: 'Player', description: 'Ký sự tu tiên' },
+    );
+
+    const pairs = [{ original: '前面有禁制', translated: 'Phía trước có cấm chế' }];
+    await controller.handleTranslateBatch(
+      {
+        type: 'TRANSLATE_BATCH',
+        items: ['小心些'],
+        contextLines: ['前面有禁制'],
+        contextPairs: pairs,
+        sourceLang: 'zh',
+        targetLang: 'vi',
+        pageContext: { title: 'Player', description: 'Ký sự tu tiên' },
+      },
+      21,
+      { title: 'Phàm Nhân Tu Tiên Tập 12 - YouTube' },
+    );
+
+    expect(translateSpy).toHaveBeenCalledWith(
+      ['小心些'],
+      ['前面有禁制'],
+      'zh',
+      'vi',
+      stored,
+      pairs,
+      {
+        title: 'Phàm Nhân Tu Tiên Tập 12',
+        description: 'Ký sự tu tiên',
+      },
+    );
+
+    await controller.handleStartCapture(21);
+    expect(startOffscreenSpy).toHaveBeenCalledWith(
+      'stream-iframe',
+      21,
+      stored,
+      {
+        title: 'Phàm Nhân Tu Tiên Tập 12',
+        description: 'Ký sự tu tiên',
+      },
+    );
+
+    await controller.handleUpdateSettings({ promptPreset: 'historical' }, 21);
+    expect(updateOffscreenSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ promptPreset: 'historical' }),
+      {
+        title: 'Phàm Nhân Tu Tiên Tập 12',
+        description: 'Ký sự tu tiên',
+      },
+    );
+  });
+
+  it('recovers telemetryMode from RECONNECTING to SUB on subtitle detection and resolves pageContext on external storage updates', async () => {
+    const badges: Array<{ tabId: number; text: string }> = [];
+    const updateOffscreenSpy = vi.fn(async () => {});
+    const initialSettings = {
+      ...DEFAULT_SETTINGS,
+      autoPageContext: false,
+      keys: { ...DEFAULT_SETTINGS.keys, geminiApiKey: 'gm-test-key' },
+    };
+
+    const controller = createBackgroundController({
+      loadSettings: async () => initialSettings,
+      saveSettings: async (patch) => ({ ...initialSettings, ...patch }),
+      sendToFrame: vi.fn(async () => {}),
+      sendToTabAll: vi.fn(async () => {}),
+      getMediaStreamId: async () => 'stream-ok',
+      getTabPageContext: async () => ({
+        title: 'External Update Video - YouTube',
+      }),
+      ensureOffscreenDocument: vi.fn(async () => {}),
+      startOffscreenCapture: vi.fn(async () => ({ ok: true })),
+      stopOffscreenCapture: vi.fn(async () => {}),
+      updateOffscreenSettings: updateOffscreenSpy,
+      setBadge: async (tabId, text) => {
+        badges.push({ tabId, text });
+      },
+      translateBatch: vi.fn(async () => []),
+    });
+
+    // Simulate failed audio error leaving tab in RECONNECTING
+    await controller.handleOffscreenError(31, 'CONNECTION_ERROR', 'AudioNode crash');
+    expect(controller.getTabStatus(31).telemetryMode).toBe('RECONNECTING');
+    expect(controller.getTabStatus(31).lastError).toBe('AudioNode crash');
+
+    // Frame discovers subtitles -> cleanly recovers to SUB and clears stale audio error
+    await controller.handleFrameReport(31, 0, {
+      hasVideo: true,
+      isPlaying: true,
+      isFullscreen: false,
+      hasSubtitles: true,
+    });
+    expect(controller.getTabStatus(31).telemetryMode).toBe('SUB');
+    expect(controller.getTabStatus(31).lastError).toBeNull();
+    expect(badges[badges.length - 1]).toEqual({ tabId: 31, text: 'SUB' });
+
+    // Start live capture with autoPageContext=false, then enable autoPageContext externally via storage.onChanged
+    await controller.handleStartCapture(31);
+    const updatedExternal = { ...initialSettings, autoPageContext: true };
+    await controller.handleExternalSettingsUpdate(updatedExternal);
+    expect(updateOffscreenSpy).toHaveBeenCalledWith(updatedExternal, {
+      title: 'External Update Video',
+    });
+  });
+
+  it('stops offscreen capture and clears capturing flag on fatal AUTH_REQUIRED error while keeping error banner and mode', async () => {
+    const stopSpy = vi.fn(async () => {});
+    const badges: Array<{ tabId: number; text: string }> = [];
+    const configured = {
+      ...DEFAULT_SETTINGS,
+      keys: { ...DEFAULT_SETTINGS.keys, geminiApiKey: 'gm-test-key' },
+    };
+
+    const controller = createBackgroundController({
+      loadSettings: async () => configured,
+      saveSettings: async () => configured,
+      sendToFrame: vi.fn(async () => {}),
+      sendToTabAll: vi.fn(async () => {}),
+      getMediaStreamId: async () => 'stream-42',
+      ensureOffscreenDocument: vi.fn(async () => {}),
+      startOffscreenCapture: vi.fn(async () => ({ ok: true })),
+      stopOffscreenCapture: stopSpy,
+      updateOffscreenSettings: vi.fn(async () => {}),
+      setBadge: async (tabId, text) => {
+        badges.push({ tabId, text });
+      },
+      translateBatch: vi.fn(async () => []),
+    });
+
+    const started = await controller.handleStartCapture(42);
+    expect(started.capturing).toBe(true);
+
+    await controller.handleOffscreenError(42, 'AUTH_REQUIRED', 'API key rejected');
+
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+    const status = controller.getTabStatus(42);
+    expect(status.capturing).toBe(false);
+    expect(status.telemetryMode).toBe('AUTH_REQUIRED');
+    expect(status.lastError).toBe('API key rejected');
+    expect(badges[badges.length - 1]).toEqual({ tabId: 42, text: 'KEY' });
+  });
+
+  it('propagates retryAfterMs from TranslatorHttpError on handleTranslateBatch failure', async () => {
+    const controller = createBackgroundController({
+      loadSettings: async () => DEFAULT_SETTINGS,
+      saveSettings: async () => DEFAULT_SETTINGS,
+      sendToFrame: vi.fn(async () => {}),
+      sendToTabAll: vi.fn(async () => {}),
+      getMediaStreamId: async () => 'stream-429',
+      ensureOffscreenDocument: vi.fn(async () => {}),
+      startOffscreenCapture: vi.fn(async () => ({ ok: true })),
+      stopOffscreenCapture: vi.fn(async () => {}),
+      updateOffscreenSettings: vi.fn(async () => {}),
+      setBadge: vi.fn(async () => {}),
+      translateBatch: async () => {
+        throw new TranslatorHttpError('[SubPulse:GeminiFlash] HTTP 429', 429, 7500);
+      },
+    });
+
+    const resp = await controller.handleTranslateBatch({
+      type: 'TRANSLATE_BATCH',
+      items: ['Hello'],
+      contextLines: [],
+      sourceLang: 'en',
+      targetLang: 'vi',
+    });
+
+    expect(resp).toEqual({
+      ok: false,
+      error: '[SubPulse:GeminiFlash] HTTP 429',
+      retryAfterMs: 7500,
+    });
+  });
+
+  it('serves 100% cache hits without calling translateBatch, splices partial hits/misses in order, isolates secrets, and clears cache', async () => {
+    const cache = createMemoryTranslationCache(100);
+    let activeSettings: SubPulseSettings = {
+      ...DEFAULT_SETTINGS,
+      textTranslator: 'gemini-flash',
+      geminiFlashModel: 'gemini-2.5-flash',
+      promptPreset: 'cinema',
+      keys: { ...DEFAULT_SETTINGS.keys, geminiApiKey: 'key-secret-1' },
+    };
+
+    const translateSpy = vi.fn(async (items: readonly string[]) =>
+      items.map((item) => `VI:${item}`),
+    );
+
+    const controller = createBackgroundController({
+      loadSettings: async () => activeSettings,
+      saveSettings: async () => activeSettings,
+      sendToFrame: vi.fn(async () => {}),
+      sendToTabAll: vi.fn(async () => {}),
+      getMediaStreamId: async () => 'stream-cache',
+      ensureOffscreenDocument: vi.fn(async () => {}),
+      startOffscreenCapture: vi.fn(async () => ({ ok: true })),
+      stopOffscreenCapture: vi.fn(async () => {}),
+      updateOffscreenSettings: vi.fn(async () => {}),
+      setBadge: vi.fn(async () => {}),
+      translateBatch: translateSpy,
+      translationCache: cache,
+    });
+
+    // Cold batch: translates A and C, persists them
+    const first = await controller.handleTranslateBatch({
+      type: 'TRANSLATE_BATCH',
+      items: ['Line A', 'Line C'],
+      contextLines: ['Prev'],
+      contextPairs: [{ original: 'Prev', translated: 'Trước' }],
+      sourceLang: 'en',
+      targetLang: 'vi',
+      pageContext: { title: 'Video Demo' },
+    });
+    expect(first).toEqual({ ok: true, translations: ['VI:Line A', 'VI:Line C'] });
+    expect(translateSpy).toHaveBeenCalledTimes(1);
+
+    // 100% hit even if secret API key rotates -> must NOT call translateBatch
+    activeSettings = {
+      ...activeSettings,
+      keys: { ...activeSettings.keys, geminiApiKey: 'key-secret-2' },
+    };
+    const fullHit = await controller.handleTranslateBatch({
+      type: 'TRANSLATE_BATCH',
+      items: ['Line C', 'Line A'],
+      contextLines: [],
+      sourceLang: 'en',
+      targetLang: 'vi',
+      pageContext: { title: 'Video Demo' },
+    });
+    expect(fullHit).toEqual({ ok: true, translations: ['VI:Line C', 'VI:Line A'] });
+    expect(translateSpy).toHaveBeenCalledTimes(1);
+
+    // Partial hit/miss: only missed middle item 'Line B' is translated and spliced in order
+    const partial = await controller.handleTranslateBatch({
+      type: 'TRANSLATE_BATCH',
+      items: ['Line A', 'Line B', 'Line C'],
+      contextLines: ['Line A'],
+      contextPairs: [{ original: 'Line A', translated: 'VI:Line A' }],
+      sourceLang: 'en',
+      targetLang: 'vi',
+      pageContext: { title: 'Video Demo' },
+    });
+    expect(partial).toEqual({
+      ok: true,
+      translations: ['VI:Line A', 'VI:Line B', 'VI:Line C'],
+    });
+    expect(translateSpy).toHaveBeenCalledTimes(2);
+    expect(translateSpy.mock.calls[1]?.[0]).toEqual(['Line B']);
+
+    // Switching promptPreset misses cache cleanly
+    activeSettings = { ...activeSettings, promptPreset: 'anime' };
+    await controller.handleTranslateBatch({
+      type: 'TRANSLATE_BATCH',
+      items: ['Line A'],
+      contextLines: [],
+      sourceLang: 'en',
+      targetLang: 'vi',
+      pageContext: { title: 'Video Demo' },
+    });
+    expect(translateSpy).toHaveBeenCalledTimes(3);
+
+    // Clear translation cache resets stored items
+    const clearResp = await controller.handleClearTranslationCache();
+    expect(clearResp).toEqual({ ok: true });
+    expect(await cache.size()).toBe(0);
+  });
+
+  it('activates fallback top frame 0 for detached WebAudio-only tabs and hands off cleanly when a child media frame mounts', async () => {
+    const sentToFrames: Array<{ tabId: number; frameId: number; message: unknown }> = [];
+    const configured = {
+      ...DEFAULT_SETTINGS,
+      keys: { ...DEFAULT_SETTINGS.keys, geminiApiKey: 'gm-test-key' },
+    };
+
+    const controller = createBackgroundController({
+      loadSettings: async () => configured,
+      saveSettings: async () => configured,
+      sendToFrame: async (tabId, frameId, message) => {
+        sentToFrames.push({ tabId, frameId, message });
+      },
+      sendToTabAll: async () => {},
+      getMediaStreamId: async () => 'stream-webaudio',
+      ensureOffscreenDocument: async () => {},
+      startOffscreenCapture: async () => ({ ok: true }),
+      stopOffscreenCapture: async () => {},
+      updateOffscreenSettings: async () => {},
+      setBadge: async () => {},
+      translateBatch: async () => [],
+    });
+
+    // Tab 31 has no DOM media frames (activeFrameId === null) -> top frame 0 becomes fallback HUD host
+    const started = await controller.handleStartCapture(31);
+    expect(started.capturing).toBe(true);
+    expect(sentToFrames).toContainEqual({
+      tabId: 31,
+      frameId: 0,
+      message: { type: 'HUD_SET_ACTIVE', active: true },
+    });
+
+    sentToFrames.length = 0;
+    const livePayload = {
+      stableText: 'Xin chào',
+      unstableText: '',
+      originalText: 'Hello',
+      telemetryMode: 'LIVE' as const,
+      latencyMs: 420,
+    };
+    await controller.handleOffscreenEvent(31, livePayload);
+    expect(sentToFrames).toContainEqual({
+      tabId: 31,
+      frameId: 0,
+      message: { type: 'HUD_SUBTITLE_EVENT', payload: livePayload },
+    });
+
+    sentToFrames.length = 0;
+    await controller.handleStopCapture(31);
+    expect(sentToFrames).toContainEqual({
+      tabId: 31,
+      frameId: 0,
+      message: {
+        type: 'HUD_SUBTITLE_EVENT',
+        payload: {
+          stableText: '',
+          unstableText: '',
+          originalText: '',
+          telemetryMode: 'IDLE',
+          latencyMs: null,
+        },
+      },
+    });
+    expect(sentToFrames).toContainEqual({
+      tabId: 31,
+      frameId: 0,
+      message: { type: 'HUD_SET_ACTIVE', active: false },
+    });
+
+    // Tab 32 starts in detached-audio fallback (frame 0), then hands off when child iframe 9 reports video
+    sentToFrames.length = 0;
+    await controller.handleStartCapture(32);
+    expect(sentToFrames).toContainEqual({
+      tabId: 32,
+      frameId: 0,
+      message: { type: 'HUD_SET_ACTIVE', active: true },
+    });
+
+    sentToFrames.length = 0;
+    await controller.handleFrameReport(32, 9, {
+      hasVideo: true,
+      isPlaying: true,
+      isFullscreen: false,
+      hasSubtitles: false,
+    });
+    expect(sentToFrames).toContainEqual({
+      tabId: 32,
+      frameId: 0,
+      message: { type: 'HUD_SET_ACTIVE', active: false },
+    });
+    expect(sentToFrames).toContainEqual({
+      tabId: 32,
+      frameId: 9,
+      message: { type: 'HUD_SET_ACTIVE', active: true },
+    });
+  });
+});

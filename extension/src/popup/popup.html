@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="vi" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SubPulse</title>
+    <link rel="stylesheet" href="tokens.css" />
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <img src="icons/icon-32.png" alt="SubPulse" class="brand-logo" width="24" height="24" />
+          <div class="brand-copy">
+            <h1>SubPulse</h1>
+            <span class="brand-tag">HUD</span>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <button
+            id="theme-btn"
+            type="button"
+            class="icon-btn"
+            title="Đổi giao diện sáng/tối"
+            aria-label="Đổi giao diện sáng/tối"
+          >
+            <svg
+              id="theme-icon-sun"
+              class="icon sm hidden"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2" />
+              <path d="M12 20v2" />
+              <path d="m4.93 4.93 1.41 1.41" />
+              <path d="m17.66 17.66 1.41 1.41" />
+              <path d="M2 12h2" />
+              <path d="M20 12h2" />
+              <path d="m6.34 17.66-1.41 1.41" />
+              <path d="m19.07 4.93-1.41 1.41" />
+            </svg>
+            <svg
+              id="theme-icon-moon"
+              class="icon sm"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+            </svg>
+          </button>
+
+          <span id="status-pill" class="status-pill" data-mode="IDLE">
+            <span id="status-bar" class="status-bar" data-tone="neutral" aria-hidden="true"></span>
+            <span id="status-text">IDLE</span>
+          </span>
+
+          <button
+            id="open-options-icon"
+            type="button"
+            class="icon-btn"
+            title="Mở trang cài đặt"
+            aria-label="Mở trang cài đặt"
+          >
+            <svg class="icon sm" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <section class="card">
+        <div class="capture-row">
+          <button id="capture-btn" class="btn btn-primary grow" type="button">
+            Bật dịch âm thanh tab
+          </button>
+          <button
+            id="toggle-mute-output"
+            type="button"
+            class="btn btn-secondary mute-btn"
+            title="Tắt tiếng phát ra loa nhưng vẫn bắt âm thanh để dịch"
+            aria-label="Tắt tiếng phát ra loa"
+          >
+            <svg class="icon sm" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M11 5 6 9H2v6h4l5 4V5z" />
+              <path d="m22 9-6 6M16 9l6 6" />
+            </svg>
+            <span>Tắt loa</span>
+          </button>
+        </div>
+        <p id="capture-hint" class="hint-text">
+          Phụ đề mềm tự dịch 0ms; bấm nút trên để dịch âm thanh trực tiếp với tab không có phụ đề
+        </p>
+        <div id="error-banner" class="alert warn" hidden></div>
+      </section>
+
+      <section class="card card-compact stack-md">
+        <div class="field">
+          <span class="label-text">Chế độ xử lý</span>
+          <div class="segmented seg-track" role="group" aria-label="Chế độ xử lý">
+            <button type="button" class="seg-btn seg-tab" data-mode="auto">Tự động</button>
+            <button type="button" class="seg-btn seg-tab" data-mode="subtitles">Phụ đề</button>
+            <button type="button" class="seg-btn seg-tab" data-mode="audio">Âm thanh</button>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <label class="field">
+            <span class="label-text">Ngôn ngữ gốc</span>
+            <select id="source-lang" class="select">
+              <option value="auto">Tự nhận diện</option>
+              <option value="en">Tiếng Anh (EN)</option>
+              <option value="ja">Tiếng Nhật (JA)</option>
+              <option value="ko">Tiếng Hàn (KO)</option>
+              <option value="zh">Tiếng Trung (ZH)</option>
+              <option value="fr">Tiếng Pháp (FR)</option>
+              <option value="de">Tiếng Đức (DE)</option>
+              <option value="es">Tiếng Tây Ban Nha (ES)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="label-text">Dịch sang</span>
+            <select id="target-lang" class="select">
+              <option value="vi">Tiếng Việt (VI)</option>
+              <option value="en">Tiếng Anh (EN)</option>
+              <option value="ja">Tiếng Nhật (JA)</option>
+              <option value="ko">Tiếng Hàn (KO)</option>
+              <option value="zh">Tiếng Trung (ZH)</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="field">
+          <div class="label-split">
+            <label class="label-text" for="audio-provider">Engine âm thanh</label>
+            <button id="change-model-btn" type="button" class="link-btn">Chọn model</button>
+          </div>
+          <select id="audio-provider" class="select">
+            <option value="gemini-live">Gemini Live (1-Hop ~450ms)</option>
+            <option value="gemini-audio-vad">Gemini Flash Audio VAD (1-Hop ổn định mọi web)</option>
+            <option value="deepgram-live">Deepgram Nova Live (~500ms)</option>
+            <option value="groq-whisper">Groq Whisper Turbo VAD (~800ms)</option>
+            <option value="openai-whisper">OpenAI Whisper VAD (~1200ms)</option>
+            <option value="local-companion">Local Whisper Companion (127.0.0.1)</option>
+          </select>
+          <div id="active-model-line" class="model-meta mono">
+            Model: gemini-2.5-flash-native-audio-preview-12-2025
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="label-split">
+            <label class="label-text" for="prompt-preset">Phong cách dịch</label>
+            <button id="edit-prompt-btn" type="button" class="link-btn">Tùy chỉnh prompt</button>
+          </div>
+          <select id="prompt-preset" class="select">
+            <option value="cinema">Phim điện ảnh / Truyền hình</option>
+            <option value="anime">Anime / Hoạt hình Nhật</option>
+            <option value="historical">Cổ trang / Tiên hiệp / Kiếm hiệp</option>
+            <option value="tech">Bài giảng / Công nghệ</option>
+            <option value="literal">Dịch sát nghĩa / Học tập</option>
+            <option value="custom">System Prompt tùy chỉnh</option>
+          </select>
+        </div>
+      </section>
+
+      <section class="card card-compact">
+        <div class="toggles-row">
+          <button id="toggle-bilingual" type="button" class="btn chip-btn">Song ngữ</button>
+          <button id="toggle-hud" type="button" class="btn chip-btn">Hiện HUD</button>
+          <button id="toggle-lock" type="button" class="btn chip-btn">Khóa vị trí</button>
+        </div>
+      </section>
+
+      <footer class="footer">
+        <span class="shortcut-note">
+          <kbd class="kbd-keycap">Alt</kbd><kbd class="kbd-keycap">T</kbd>
+          <span>Dịch</span>
+          <span class="sep">·</span>
+          <kbd class="kbd-keycap">Alt</kbd><kbd class="kbd-keycap">B</kbd>
+          <span>Song ngữ</span>
+        </span>
+        <button id="open-options" type="button" class="link-btn">Cài đặt API</button>
+      </footer>
+    </main>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

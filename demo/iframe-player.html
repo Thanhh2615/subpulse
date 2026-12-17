@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Iframe Player</title>
+    <style>
+      body {
+        margin: 0;
+        background: #020617;
+        color: #f8fafc;
+        font-family: system-ui, sans-serif;
+        display: grid;
+        place-items: center;
+        height: 100vh;
+      }
+      .box {
+        position: relative;
+        width: 100%;
+        height: 100%;
+      }
+      video {
+        width: 100%;
+        height: 100%;
+        background: #000;
+      }
+      .bar {
+        position: absolute;
+        top: 10px;
+        left: 10px;
+        display: flex;
+        gap: 8px;
+      }
+      button {
+        padding: 6px 10px;
+        border-radius: 6px;
+        border: 1px solid rgba(255, 255, 255, 0.2);
+        background: rgba(11, 13, 18, 0.85);
+        color: #f8fafc;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="player-wrap" class="box">
+      <video id="frame-video" controls playsinline muted loop></video>
+      <div class="bar">
+        <button id="play-btn" type="button">Play Iframe</button>
+        <button id="fs-btn" type="button">Fullscreen Iframe</button>
+      </div>
+    </div>
+
+    <script>
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 360;
+      const ctx = canvas.getContext('2d');
+      let tick = 0;
+      setInterval(() => {
+        tick += 1;
+        ctx.fillStyle = '#1e1b4b';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = '#e2e8f0';
+        ctx.font = 'bold 26px monospace';
+        ctx.fillText('Embedded Iframe Stream #' + tick, 48, 180);
+      }, 100);
+
+      const video = document.getElementById('frame-video');
+      video.srcObject = canvas.captureStream(15);
+
+      const vtt = [
+        'WEBVTT',
+        '',
+        '00:00.500 --> 00:04.500',
+        'Embedded iframe player has entered focus.',
+        '',
+        '00:05.000 --> 00:10.000',
+        'Subtitles must stay crisp inside fullscreen mode.',
+      ].join('\n');
+
+      const track = document.createElement('track');
+      track.kind = 'subtitles';
+      track.srclang = 'en';
+      track.default = true;
+      track.src = URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }));
+      video.appendChild(track);
+
+      document.getElementById('play-btn').addEventListener('click', () => {
+        video.play().catch(() => {});
+      });
+      document.getElementById('fs-btn').addEventListener('click', () => {
+        document.getElementById('player-wrap').requestFullscreen?.().catch(() => {});
+      });
+    </script>
+  </body>
+</html>

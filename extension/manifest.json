@@ -1,0 +1,85 @@
+{
+  "manifest_version": 3,
+  "name": "SubPulse",
+  "version": "1.0.0",
+  "description": "Ultra-low-latency Cinema HUD video translator for soft subtitles and live browser tab audio across any website.",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "permissions": [
+    "tabCapture",
+    "offscreen",
+    "storage",
+    "activeTab",
+    "scripting"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "SubPulse HUD Translator",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png"
+    }
+  },
+  "options_page": "options.html",
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["page-hook.js"],
+      "all_frames": true,
+      "match_about_blank": true,
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "all_frames": true,
+      "match_about_blank": true,
+      "run_at": "document_idle",
+      "world": "ISOLATED"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["pcm-vad-worklet.js"],
+      "matches": ["<all_urls>"]
+    }
+  ],
+  "commands": {
+    "toggle-translation": {
+      "suggested_key": {
+        "default": "Alt+T"
+      },
+      "description": "Toggle live video translation on current tab"
+    },
+    "toggle-bilingual": {
+      "suggested_key": {
+        "default": "Alt+B"
+      },
+      "description": "Toggle bilingual subtitle line in HUD"
+    },
+    "toggle-hud": {
+      "suggested_key": {
+        "default": "Alt+H"
+      },
+      "description": "Show or hide SubPulse Cinema HUD"
+    },
+    "toggle-lock": {
+      "suggested_key": {
+        "default": "Alt+L"
+      },
+      "description": "Lock or unlock HUD drag position"
+    }
+  }
+}
