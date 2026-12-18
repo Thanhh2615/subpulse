@@ -216,3 +216,37 @@ async def test_companion_drops_repetition_loop_and_streams_following_normal_spee
             assert engine.prompts == ["", ""]
     finally:
         await handle.close()
+
+
+@pytest.mark.asyncio
+async def test_companion_health_endpoint_reports_model_and_device_without_leaking_token():
+    import urllib.request
+
+    engine = FakeTranscriptionEngine(reply_text="OK")
+    secret_token = "super-secret-health-token-12345"
+    handle = await start_companion_server(
+        host="127.0.0.1",
+        port=0,
+        token=secret_token,
+        engine=engine,
+    )
+    try:
+        def _fetch_health():
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{handle.port}/health",
+                headers={"Origin": "chrome-extension://abcdefghijklmnop"},
+            )
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                return resp.status, resp.read().decode("utf-8")
+
+        status, body = await asyncio.to_thread(_fetch_health)
+        assert status == 200
+        assert secret_token not in body
+        payload = json.loads(body)
+        assert payload["status"] == "ok"
+        assert payload["model"] == "mock-tiny"
+        assert payload["device"] == "cpu-mock"
+        assert payload["computeType"] == "int8"
+        assert payload["authRequired"] is True
+    finally:
+        await handle.close()

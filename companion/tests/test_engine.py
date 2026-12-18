@@ -125,3 +125,32 @@ def test_faster_whisper_engine_passes_quality_thresholds_and_filters_segments(mo
     assert kwargs["compression_ratio_threshold"] == 2.4
     assert kwargs["condition_on_previous_text"] is False
     assert kwargs["initial_prompt"] == "prev"
+
+
+def test_faster_whisper_engine_falls_back_to_cpu_when_cuda_dll_missing_in_auto_mode(monkeypatch):
+    import subpulse_companion.engine as engine_mod
+
+    attempted = []
+    fake_np = SimpleNamespace(int16="int16", float32="float32")
+
+    class FlakyCudaWhisperModel:
+        def __init__(self, model_name, device, compute_type):
+            attempted.append((model_name, device, compute_type))
+            if device == "cuda":
+                raise RuntimeError("Library cublas64_12.dll is not found or cannot be loaded")
+
+    monkeypatch.setitem(sys.modules, "numpy", fake_np)
+    monkeypatch.setitem(
+        sys.modules,
+        "faster_whisper",
+        SimpleNamespace(WhisperModel=FlakyCudaWhisperModel),
+    )
+    monkeypatch.setattr(engine_mod, "_detect_cuda_available", lambda: True)
+
+    eng = FasterWhisperEngine(model_name="small", device="auto")
+    assert eng.device == "cpu"
+    assert eng.compute_type == "int8"
+    assert attempted == [
+        ("small", "cuda", "int8_float16"),
+        ("small", "cpu", "int8"),
+    ]

@@ -33,22 +33,38 @@ async def _run_forever(
     *, host: str, port: int, token: str, model: str, device: str
 ) -> None:
     engine = FasterWhisperEngine(model_name=model, device=device)
-    handle = await start_companion_server(
-        host=host, port=port, token=token, engine=engine
-    )
-    print(f"[SubPulse:Companion] Listening on ws://{handle.host}:{handle.port}/ws/stream")
-    print(f"[SubPulse:Companion] Token file: {_default_token_path()}")
-    print(f"[SubPulse:Companion] Auth token: {token}")
+    try:
+        handle = await start_companion_server(
+            host=host, port=port, token=token, engine=engine
+        )
+    except OSError as exc:
+        print(
+            f"[SubPulse:Companion] Failed to bind {host}:{port} ({exc}). "
+            "Another Companion process may already be running on this port; close it or pass --port 8766.",
+            flush=True,
+        )
+        raise SystemExit(1) from exc
+    print(f"[SubPulse:Companion] Listening on ws://{handle.host}:{handle.port}/ws/stream", flush=True)
+    print(f"[SubPulse:Companion] Health check: http://{handle.host}:{handle.port}/health", flush=True)
+    print(f"[SubPulse:Companion] Token file: {_default_token_path()}", flush=True)
+    print(f"[SubPulse:Companion] Auth token: {token}", flush=True)
     try:
         await handle.server.serve_forever()
     finally:
         await handle.close()
 
 
+def _valid_port(raw: str) -> int:
+    port = int(raw)
+    if port < 1024 or port > 65535:
+        raise argparse.ArgumentTypeError("Port must be between 1024 and 65535.")
+    return port
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="SubPulse Local Whisper Companion")
     parser.add_argument("--host", default="127.0.0.1", choices=["127.0.0.1", "localhost"])
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--port", type=_valid_port, default=8765)
     parser.add_argument("--model", default="small")
     parser.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
     parser.add_argument("--token", default="")
@@ -66,4 +82,4 @@ def main() -> None:
             )
         )
     except KeyboardInterrupt:
-        print("[SubPulse:Companion] Shutdown requested")
+        print("[SubPulse:Companion] Shutdown requested", flush=True)

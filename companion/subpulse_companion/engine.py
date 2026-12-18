@@ -98,11 +98,29 @@ class FasterWhisperEngine:
         self.compute_type = compute
         self.model_name = model_name
 
+        print(
+            f"[SubPulse:Companion] Loading Whisper model '{model_name}' on {resolved_device}/{compute} "
+            "(first run downloads weights from HuggingFace)...",
+            flush=True,
+        )
         t0 = time.monotonic()
-        self._model = WhisperModel(model_name, device=resolved_device, compute_type=compute)
+        try:
+            self._model = WhisperModel(model_name, device=resolved_device, compute_type=compute)
+        except Exception as exc:
+            if device == "auto" and resolved_device == "cuda":
+                print(
+                    f"[SubPulse:Companion] CUDA initialization failed ({exc}); falling back to CPU (int8)...",
+                    flush=True,
+                )
+                self.device = "cpu"
+                self.compute_type = "int8"
+                self._model = WhisperModel(model_name, device="cpu", compute_type="int8")
+            else:
+                raise
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         print(
-            f"[SubPulse:Companion] Model ready ({model_name} on {resolved_device}/{compute}) in {elapsed_ms}ms"
+            f"[SubPulse:Companion] Model ready ({model_name} on {self.device}/{self.compute_type}) in {elapsed_ms}ms",
+            flush=True,
         )
 
     def transcribe(

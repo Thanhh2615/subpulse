@@ -9,6 +9,7 @@ from typing import Optional
 from urllib.parse import parse_qs, urlparse
 import websockets
 from websockets.asyncio.server import Server, ServerConnection, serve
+from websockets.datastructures import Headers
 from websockets.http11 import Request, Response
 
 from .engine import TranscriptionEngine
@@ -133,6 +134,27 @@ async def start_companion_server(
             )
 
         parsed = urlparse(request.path)
+        if parsed.path == "/health":
+            body = json.dumps(
+                {
+                    "status": "ok",
+                    "model": engine.model_name,
+                    "device": engine.device,
+                    "computeType": engine.compute_type,
+                    "authRequired": True,
+                }
+            ).encode("utf-8")
+            headers = Headers(
+                [
+                    ("Content-Type", "application/json; charset=utf-8"),
+                    ("Content-Length", str(len(body))),
+                    ("Cache-Control", "no-store"),
+                ]
+            )
+            if origin:
+                headers["Access-Control-Allow-Origin"] = origin
+            return Response(HTTPStatus.OK.value, HTTPStatus.OK.phrase, headers, body)
+
         if parsed.path != "/ws/stream":
             return connection.respond(HTTPStatus.NOT_FOUND, "Not found.\n")
 
