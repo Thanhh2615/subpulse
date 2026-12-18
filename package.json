@@ -1,11 +1,12 @@
 {
   "name": "subpulse",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "Ultra-low-latency HUD video translator extension and optional local Whisper companion",
   "scripts": {
     "build": "node scripts/build.mjs",
+    "package": "node scripts/package-release.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",

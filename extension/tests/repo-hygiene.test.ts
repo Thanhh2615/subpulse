@@ -49,7 +49,7 @@ function walkTextFiles(dir: string, out: string[] = []): string[] {
 }
 
 describe('SubPulse repository hygiene, version alignment, and CI contracts', () => {
-  it('aligns version 1.0.0 across Node, Extension manifest, Options UI, and Python Companion', () => {
+  it('aligns version across Node, Extension manifest, Options UI, and Python Companion', () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
       version: string;
     };
@@ -66,11 +66,12 @@ describe('SubPulse repository hygiene, version alignment, and CI contracts', () 
       'utf8',
     );
 
-    expect(pkg.version).toBe('1.0.0');
-    expect(manifest.version).toBe('1.0.0');
-    expect(pyproject).toMatch(/^version\s*=\s*"1\.0\.0"/m);
-    expect(pyInit).toContain('__version__ = "1.0.0"');
-    expect(optionsHtml).toContain('<span class="appversion mono">1.0.0</span>');
+    const expectedVersion = pkg.version;
+    expect(expectedVersion).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(manifest.version).toBe(expectedVersion);
+    expect(pyproject).toMatch(new RegExp(`^version\\s*=\\s*"${expectedVersion.replaceAll('.', '\\.')}"`, 'm'));
+    expect(pyInit).toContain(`__version__ = "${expectedVersion}"`);
+    expect(optionsHtml).toContain(`<span class="appversion mono">${expectedVersion}</span>`);
   });
 
   it('contains zero legacy/reference project names, personal paths, or hardcoded API keys', () => {

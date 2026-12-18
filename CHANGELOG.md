@@ -2,6 +2,20 @@
 
 All notable changes to **SubPulse** are documented in this file.
 
+## [1.1.0] - 2026-12-18
+
+### Added
+- **VOD Audio Lookahead v2 (`mediabunny` + WebCodecs Offscreen Worker + HLS):** Pre-transcribes and pre-translates upcoming audio windows on finite, non-DRM VOD videos without subtitles using an ESM Web Worker (`vod-decode-worker.js`) hosted in the MV3 Offscreen Document (`USER_MEDIA` + `WORKERS`). Supports HTTP `206 Partial Content` Range fetching for large MP4/WebM/MKV files (no 48 MB ceiling), VOD HLS `.m3u8` playlists (automatically choosing audio-only / lowest-bitrate renditions), and passive MSE audio segments (with MP4 `moof` and WebM `Cluster` boundary splitting + `OfflineAudioContext` fallback).
+- **Strict Fail-Closed DRM & Scoped DNR Referer Rules:** Blocks encrypted streams immediately (`DRM_BLOCKED`) across EME `mediaKeys`, `setMediaKeys`, `encrypted`, MP4 `pssh`/`enca`/`schm`, WebM `ContentEncodings`, and HLS `#EXT-X-KEY` / `#EXT-X-SESSION-KEY` (including `#EXTM3U` sniffing on opaque `octet-stream` variant playlists). Uses tightly scoped `declarativeNetRequestWithHostAccess` origin-only `Referer` session rules locked to extension-initiated Offscreen requests (`tabIds: [-1]`, `initiatorDomains`, per-CDN `requestDomains`, excluding all STT/LLM/translator/local hosts).
+- **Non-Aborting `LookaheadScheduler.mergeCues` & Adaptive Windows:** Fetches an initial `8s` window after video start or seek for rapid time-to-first-cue, then scales to `15s` slices (`<= 20s` RPC budget) while preserving in-flight cue translations.
+- **Workbench UI Overhaul, Shortcuts & Packaging:** Full-width Options workbench, live 16:9 HUD preview, custom shortcut recorder, per-provider credential test buttons, speed presets, and reproducible `npm run package` release bundler (`subpulse-extension-v<version>.zip` + `SHA256SUMS.txt`).
+
+### Changed
+- **Ultra-Low-Latency Live Audio Pipeline (All 6 Engines):**
+  - Upgraded **Deepgram Live** to `nova-3` with 20 ms zero-batch PCM streaming, `no_delay=true`, LocalAgreement-2 + speculative prefix + clause-level early commit and delta-only final translation (`live-translator.ts`).
+  - Optimized **Gemini Live** (40 ms PCM frames, bounded speech-turn flushing), **Gemini Flash Audio VAD** (`streamGenerateContent` SSE + `thinkingBudget: 0`), **Groq/OpenAI Whisper VAD** (pipelined concurrency-2 Micro-VAD + SSE streaming on `gpt-4o-transcribe`), **Text Translator** (SSE token streaming + session cache), and **Local Whisper Companion** (650 ms live interim snapshots, `without_timestamps=True`, `temperature=0.0`).
+- **Verification & CI:** Expanded automated coverage to **275 Vitest tests across 37 suites** and **16 Python Companion pytest checks**.
+
 ## [1.0.0] - 2026-12-17
 
 ### Added
