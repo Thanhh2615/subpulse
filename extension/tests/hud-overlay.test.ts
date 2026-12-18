@@ -107,7 +107,7 @@ describe('createHudOverlay', () => {
   });
 
   it('keeps error toast visible across untranslated fallback renders, clears it on final translated subtitle, and keeps toast out of flex flow', () => {
-    expect(HUD_SHADOW_STYLES).toMatch(/\.sp-stage[\s\S]*?transform:\s*translate\(-50%,\s*-100%\)/);
+    expect(HUD_SHADOW_STYLES).toMatch(/\.sp-stage[\s\S]*?transform:\s*translate3d\(/);
     expect(HUD_SHADOW_STYLES).toMatch(/\.sp-toast[\s\S]*?position:\s*absolute/);
 
     const hud = createHudOverlay({
@@ -196,5 +196,232 @@ describe('createHudOverlay', () => {
     expect(shadow?.querySelectorAll('.sp-rail-item').length).toBe(1);
 
     hud.dispose();
+  });
+
+  it('supports lag-free 2D full-screen dragging without IPC spam during pointermove and commits once on pointerup', () => {
+    const onAction = vi.fn();
+    Object.defineProperty(window, 'innerWidth', { value: 1024, configurable: true });
+    Object.defineProperty(window, 'innerHeight', { value: 624, configurable: true });
+
+    const hud = createHudOverlay({
+      settings: { ...DEFAULT_SETTINGS, hudPosXPercent: 50, hudPosYPercent: 84, hudLocked: false },
+      onAction,
+    });
+    hud.setActive(true);
+
+    const shadow = document.getElementById('subpulse-hud-root')?.shadowRoot;
+    const root = shadow?.querySelector('.sp-root') as HTMLElement | null;
+    const stage = shadow?.querySelector('.sp-stage') as HTMLElement | null;
+    const dragGrip = shadow?.querySelector('.sp-drag-grip') as HTMLElement | null;
+    expect(root).not.toBeNull();
+    expect(stage).not.toBeNull();
+    expect(dragGrip).not.toBeNull();
+
+    vi.spyOn(root!, 'getBoundingClientRect').mockReturnValue({
+      left: 12,
+      top: 12,
+      right: 1012,
+      bottom: 612,
+      width: 1000,
+      height: 600,
+      x: 12,
+      y: 12,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(stage!, 'getBoundingClientRect').mockReturnValue({
+      left: 412,
+      top: 432,
+      right: 612,
+      bottom: 532,
+      width: 200,
+      height: 100,
+      x: 412,
+      y: 432,
+      toJSON: () => ({}),
+    });
+
+    // Start dragging from (500, 500) toward top-left corner across 20 rapid pointermove events
+    dragGrip!.dispatchEvent(
+      new MouseEvent('pointerdown', { clientX: 500, clientY: 500, button: 0, bubbles: true }),
+    );
+    for (let step = 1; step <= 20; step += 1) {
+      window.dispatchEvent(
+        new MouseEvent('pointermove', {
+          clientX: 500 - step * 25,
+          clientY: 500 - step * 25,
+          bubbles: true,
+        }),
+      );
+    }
+
+    // ZERO onAction IPC calls while dragging -> completely eliminates storage/IPC lag storm!
+    expect(onAction).not.toHaveBeenCalled();
+
+    // Incoming stale settings echo mid-drag MUST NOT snap HUD back while dragging
+    hud.updateSettings({ ...DEFAULT_SETTINGS, hudPosXPercent: 50, hudPosYPercent: 84 });
+    expect(stage?.getAttribute('data-dragging')).toBe('true');
+
+    // Release mouse -> commits final 2D position ONCE (clamped cleanly to top-left 0%, 0%)
+    window.dispatchEvent(
+      new MouseEvent('pointerup', { clientX: 0, clientY: 0, bubbles: true }),
+    );
+    expect(onAction).toHaveBeenCalledTimes(1);
+    expect(onAction).toHaveBeenCalledWith({
+      type: 'set-pos',
+      xPercent: 0,
+      yPercent: 0,
+    });
+    expect(root?.style.getPropertyValue('--sp-pos-x')).toBe('0%');
+    expect(root?.style.getPropertyValue('--sp-pos-y')).toBe('0%');
+    expect(stage?.getAttribute('data-toast-side')).toBe('bottom');
+
+    // Double-clicking drag grip resets HUD back to default center-bottom (50%, 84%)
+    dragGrip!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    expect(onAction).toHaveBeenLastCalledWith({
+      type: 'set-pos',
+      xPercent: 50,
+      yPercent: 84,
+    });
+
+    hud.dispose();
+  });
+
+  it('cancels active drag cleanly if hudLocked turns true mid-drag and aligns edge toasts horizontally', () => {
+    const onAction = vi.fn();
+    const hud = createHudOverlay({
+      settings: { ...DEFAULT_SETTINGS, hudPosXPercent: 50, hudPosYPercent: 84, hudLocked: false },
+      onAction,
+    });
+    hud.setActive(true);
+
+    const shadow = document.getElementById('subpulse-hud-root')?.shadowRoot;
+    const root = shadow?.querySelector('.sp-root');
+    const stage = shadow?.querySelector('.sp-stage');
+    const dragGrip = shadow?.querySelector('.sp-drag-grip');
+    if (
+      !(root instanceof HTMLElement) ||
+      !(stage instanceof HTMLElement) ||
+      !(dragGrip instanceof HTMLElement)
+    ) {
+      throw new Error('Expected HUD elements to be mounted');
+    }
+
+    // Toast horizontal alignment adapts near left and right edges to prevent clipping
+    expect(stage.getAttribute('data-toast-align')).toBe('center');
+    hud.updateSettings({ ...DEFAULT_SETTINGS, hudPosXPercent: 8, hudPosYPercent: 84, hudLocked: false });
+    expect(stage.getAttribute('data-toast-align')).toBe('left');
+    hud.updateSettings({ ...DEFAULT_SETTINGS, hudPosXPercent: 92, hudPosYPercent: 84, hudLocked: false });
+    expect(stage.getAttribute('data-toast-align')).toBe('right');
+    hud.updateSettings({ ...DEFAULT_SETTINGS, hudPosXPercent: 50, hudPosYPercent: 84, hudLocked: false });
+
+    vi.spyOn(root, 'getBoundingClientRect').mockReturnValue({
+      left: 12,
+      top: 12,
+      right: 1012,
+      bottom: 612,
+      width: 1000,
+      height: 600,
+      x: 12,
+      y: 12,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(stage, 'getBoundingClientRect').mockReturnValue({
+      left: 412,
+      top: 432,
+      right: 612,
+      bottom: 532,
+      width: 200,
+      height: 100,
+      x: 412,
+      y: 432,
+      toJSON: () => ({}),
+    });
+
+    // Begin dragging
+    dragGrip.dispatchEvent(
+      new MouseEvent('pointerdown', { clientX: 500, clientY: 500, button: 0, bubbles: true }),
+    );
+    window.dispatchEvent(
+      new MouseEvent('pointermove', { clientX: 300, clientY: 300, bubbles: true }),
+    );
+    expect(stage.getAttribute('data-dragging')).toBe('true');
+
+    // User presses Alt+L to lock HUD while dragging -> drag must cancel immediately
+    hud.updateSettings({ ...DEFAULT_SETTINGS, hudPosXPercent: 50, hudPosYPercent: 84, hudLocked: true });
+    expect(stage.getAttribute('data-dragging')).toBeNull();
+    expect(stage.style.getPropertyValue('--sp-drag-dx')).toBe('0px');
+
+    // Releasing pointer afterwards MUST NOT commit any position change
+    window.dispatchEvent(
+      new MouseEvent('pointerup', { clientX: 250, clientY: 250, bubbles: true }),
+    );
+    expect(onAction).not.toHaveBeenCalled();
+
+    hud.dispose();
+  });
+
+  it('un-fades capsule immediately when hudVisible flips false->true or reveal() is called, and shows temporary reveal toast when subtitle band is empty', () => {
+    vi.useFakeTimers();
+    try {
+      const hud = createHudOverlay({
+        settings: { ...DEFAULT_SETTINGS, hudVisible: true, hudAutoFadeMs: 1200 },
+        onAction: vi.fn(),
+      });
+      hud.setActive(true);
+
+      const shadow = document.getElementById('subpulse-hud-root')?.shadowRoot;
+      const capsule = shadow?.querySelector('.sp-capsule');
+      const toast = shadow?.querySelector('.sp-toast');
+
+      // Let capsule auto-fade completely while subtitle band is empty
+      vi.advanceTimersByTime(1500);
+      expect(capsule?.getAttribute('data-faded')).toBe('true');
+
+      // Hide HUD then show HUD again -> capsule must immediately un-fade so HUD is visible
+      hud.updateSettings({ ...DEFAULT_SETTINGS, hudVisible: false, hudAutoFadeMs: 1200 });
+      hud.updateSettings({ ...DEFAULT_SETTINGS, hudVisible: true, hudAutoFadeMs: 1200 });
+      expect(capsule?.getAttribute('data-faded')).toBe('false');
+
+      // Let it fade again, then call reveal() explicitly -> un-fades + shows transient toast
+      vi.advanceTimersByTime(1500);
+      expect(capsule?.getAttribute('data-faded')).toBe('true');
+
+      hud.reveal('HUD đã bật · Sẵn sàng dịch');
+      expect(capsule?.getAttribute('data-faded')).toBe('false');
+      expect(toast?.getAttribute('data-visible')).toBe('true');
+      expect(toast?.textContent).toContain('HUD đã bật');
+
+      // Reveal toast auto-dismisses cleanly after transient window
+      vi.advanceTimersByTime(3200);
+      expect(toast?.getAttribute('data-visible')).toBe('false');
+
+      hud.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('restarts capsule auto-fade timer immediately when hudAutoFadeMs changes in updateSettings', () => {
+    vi.useFakeTimers();
+    try {
+      const hud = createHudOverlay({
+        settings: { ...DEFAULT_SETTINGS, hudVisible: true, hudAutoFadeMs: 5000 },
+        onAction: vi.fn(),
+      });
+      hud.setActive(true);
+      const capsule = document
+        .getElementById('subpulse-hud-root')
+        ?.shadowRoot?.querySelector('.sp-capsule');
+      expect(capsule?.getAttribute('data-faded')).toBe('false');
+
+      // Shorten hudAutoFadeMs to 900ms while capsule is visible -> must fade at 950ms (not 5000ms)
+      hud.updateSettings({ ...DEFAULT_SETTINGS, hudVisible: true, hudAutoFadeMs: 900 });
+      vi.advanceTimersByTime(950);
+      expect(capsule?.getAttribute('data-faded')).toBe('true');
+
+      hud.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -644,4 +644,150 @@ describe('createMediaObserver', () => {
     expect(initialAdStates).toEqual([true]);
     preAdObserver.dispose();
   });
+
+  it('fires onNavigationReset even without prior subtitles (audio mode), deduplicates same-URL resets, and avoids collapsing non-YouTube timedtext URLs', () => {
+    const navResets: number[] = [];
+    const discoveredSnapshots: string[][] = [];
+
+    const observer = createMediaObserver({
+      onStateChange: () => {},
+      onCuesDiscovered: (cues) => discoveredSnapshots.push(cues.map((c) => c.text)),
+      onTimeUpdate: () => {},
+      onSeeked: () => {},
+      onNavigationReset: () => navResets.push(1),
+    });
+
+    observer.start();
+
+    // Audio-only mode (no subtitles discovered yet): SPA navigation MUST still invoke onNavigationReset once
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: {
+          source: 'subpulse-page-hook',
+          type: 'VIDEO_NAVIGATION',
+          url: 'https://example.com/watch/audio-2',
+        },
+      }),
+    );
+    // Duplicate VIDEO_NAVIGATION for the exact same URL must NOT wipe freshly discovered state
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: {
+          source: 'subpulse-page-hook',
+          type: 'VIDEO_NAVIGATION',
+          url: 'https://example.com/watch/audio-2',
+        },
+      }),
+    );
+    expect(navResets).toHaveLength(1);
+
+    // Non-YouTube player using /timedtext chunked URLs without v/lang params MUST merge Chunk 1 + Chunk 2
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: {
+          source: 'subpulse-page-hook',
+          type: 'SUBTITLE_PAYLOAD',
+          url: 'https://stream.example.com/timedtext/chunk1.vtt',
+          contentType: 'text/vtt',
+          body: 'WEBVTT\n\n00:01.000 --> 00:03.000\nChunk one',
+        },
+      }),
+    );
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: {
+          source: 'subpulse-page-hook',
+          type: 'SUBTITLE_PAYLOAD',
+          url: 'https://stream.example.com/timedtext/chunk2.vtt',
+          contentType: 'text/vtt',
+          body: 'WEBVTT\n\n00:04.000 --> 00:06.000\nChunk two',
+        },
+      }),
+    );
+
+    expect(discoveredSnapshots[discoveredSnapshots.length - 1]).toEqual([
+      'Chunk one',
+      'Chunk two',
+    ]);
+
+    observer.dispose();
+  });
+
+  it('ignores hash and YouTube timestamp-only URL changes without wiping subtitles, while resetting on actual video changes', () => {
+    const navResets: number[] = [];
+    const reports: Array<{ hasSubtitles: boolean }> = [];
+
+    const observer = createMediaObserver({
+      onStateChange: (report) => reports.push({ hasSubtitles: report.hasSubtitles }),
+      onCuesDiscovered: () => {},
+      onTimeUpdate: () => {},
+      onSeeked: () => {},
+      onNavigationReset: () => navResets.push(1),
+    });
+
+    observer.start();
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: {
+          source: 'subpulse-page-hook',
+          type: 'VIDEO_NAVIGATION',
+          url: 'https://www.youtube.com/watch?v=abc123',
+        },
+      }),
+    );
+    expect(navResets).toHaveLength(1);
+
+    // Load subtitles on video abc123
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: {
+          source: 'subpulse-page-hook',
+          type: 'SUBTITLE_PAYLOAD',
+          url: 'https://www.youtube.com/api/timedtext?v=abc123&lang=en&fmt=json3',
+          contentType: 'application/json',
+          body: JSON.stringify({
+            events: [{ tStartMs: 1000, dDurationMs: 2500, segs: [{ utf8: 'Chapter one' }] }],
+          }),
+        },
+      }),
+    );
+    expect(reports[reports.length - 1]?.hasSubtitles).toBe(true);
+
+    // Clicking a timestamp link (&t=120s) or hash anchor (#comments) on the SAME video MUST NOT reset subtitles
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: {
+          source: 'subpulse-page-hook',
+          type: 'VIDEO_NAVIGATION',
+          url: 'https://www.youtube.com/watch?v=abc123&t=120s#comments',
+        },
+      }),
+    );
+    expect(navResets).toHaveLength(1);
+    expect(reports[reports.length - 1]?.hasSubtitles).toBe(true);
+
+    // Switching to a different video ID DOES trigger reset and clears stale subtitles
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: {
+          source: 'subpulse-page-hook',
+          type: 'VIDEO_NAVIGATION',
+          url: 'https://www.youtube.com/watch?v=def456',
+        },
+      }),
+    );
+    expect(navResets).toHaveLength(2);
+    expect(reports[reports.length - 1]?.hasSubtitles).toBe(false);
+
+    observer.dispose();
+  });
 });

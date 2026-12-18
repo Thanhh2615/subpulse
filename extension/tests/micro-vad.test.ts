@@ -101,4 +101,35 @@ describe('createMicroVadSegmenter', () => {
     expect(second).not.toBeNull();
     expect(second?.durationMs).toBeGreaterThanOrEqual(200);
   });
+
+  it('does not copy the entire previous utterance into preRoll when preRollMs is 0', () => {
+    const vad = createMicroVadSegmenter({
+      preRollMs: 0,
+      pauseMs: 200,
+      minSpeechMs: 200,
+    });
+
+    // Utterance 1: 600ms speech + 200ms silence -> emits ~600ms segment
+    for (let i = 0; i < 30; i += 1) {
+      vad.pushFrame(makeFrame(0.25, 320), i * 20);
+    }
+    let first = null;
+    for (let i = 0; i < 12; i += 1) {
+      first = vad.pushFrame(makeFrame(0.001, 60), 600 + i * 20);
+      if (first) break;
+    }
+    expect(first).not.toBeNull();
+
+    // Utterance 2: 300ms speech + 200ms silence -> MUST NOT include Utterance 1 (~600ms) in preRoll
+    for (let i = 0; i < 15; i += 1) {
+      vad.pushFrame(makeFrame(0.25, 320), 2000 + i * 20);
+    }
+    let second = null;
+    for (let i = 0; i < 12; i += 1) {
+      second = vad.pushFrame(makeFrame(0.001, 60), 2300 + i * 20);
+      if (second) break;
+    }
+    expect(second).not.toBeNull();
+    expect(second!.durationMs).toBeLessThan(450);
+  });
 });

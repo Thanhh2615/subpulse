@@ -1,6 +1,7 @@
 import { createFrameArbiter } from '../core/frame-arbiter';
 import { sanitizePageContext } from '../core/prompt-builder';
 import { TranslatorHttpError } from '../providers/text-translator';
+import type { ShortcutCommandName } from '../shared/shortcuts';
 import {
   hasConfiguredAudioKey,
   sanitizeSettings,
@@ -11,8 +12,10 @@ import type {
   FramePresenceReport,
   HudSubtitlePayload,
   HudTelemetryMode,
+  OffscreenCaptureState,
   PageContextInfo,
   RuntimeMessage,
+  SetHudVisibilityResponse,
   SubPulseSettings,
   TabStatusResponse,
   TranslateBatchResponse,
@@ -43,9 +46,13 @@ export interface BackgroundDeps {
     tabId: number,
     message: RuntimeMessage,
   ) => Promise<void>;
+  readonly ensureTabInjected?: (
+    tabId: number,
+  ) => Promise<{ readonly ok: boolean; readonly error?: string }>;
   readonly getMediaStreamId: (tabId: number) => Promise<string>;
   readonly getTabPageContext?: (tabId: number) => Promise<PageContextInfo | null>;
   readonly ensureOffscreenDocument: () => Promise<void>;
+  readonly getOffscreenState?: () => Promise<OffscreenCaptureState | null>;
   readonly startOffscreenCapture: (
     streamId: string,
     tabId: number,
@@ -56,7 +63,7 @@ export interface BackgroundDeps {
   readonly updateOffscreenSettings: (
     settings: SubPulseSettings,
     pageContext?: PageContextInfo | null,
-  ) => Promise<void>;
+  ) => Promise<StartOffscreenResult | void>;
   readonly setBadge: (tabId: number, text: string) => Promise<void>;
   readonly translateBatch: (
     items: readonly string[],
@@ -89,6 +96,9 @@ export interface BackgroundController {
   ): Promise<void>;
   handleFrameRemoved(tabId: number, frameId: number): Promise<void>;
   handleTabRemoved(tabId: number): Promise<void>;
+  handleTabNavigated(tabId: number, url?: string): Promise<void>;
+  handleTabLoadComplete(tabId: number, url?: string): Promise<void>;
+  handleTabUrlChanged(tabId: number, url?: string): Promise<void>;
   handleTranslateBatch(
     msg: Extract<RuntimeMessage, { readonly type: 'TRANSLATE_BATCH' }>,
     senderTabId?: number,
@@ -107,12 +117,69 @@ export interface BackgroundController {
     senderTabId?: number,
   ): Promise<SubPulseSettings>;
   handleExternalSettingsUpdate(next: SubPulseSettings): Promise<void>;
-  handleCommand(
+  handleCommand(tabId: number, command: ShortcutCommandName): Promise<void>;
+  handleSetHudVisibility(
     tabId: number,
-    command: 'toggle-translation' | 'toggle-bilingual' | 'toggle-hud' | 'toggle-lock',
-  ): Promise<void>;
+    visible: boolean,
+    reveal?: boolean,
+  ): Promise<SetHudVisibilityResponse>;
   handleClearTranslationCache(): Promise<{ readonly ok: boolean }>;
+  hasReportedFrames(tabId: number): boolean;
   getTabStatus(tabId: number): TabStatusResponse;
+  getTabStatusAsync(tabId: number): Promise<TabStatusResponse>;
+}
+
+function isInjectableWebUrl(url?: string): boolean {
+  return Boolean(url && (url.startsWith('http://') || url.startsWith('https://')));
+}
+
+function isVadSegmentProvider(provider: SubPulseSettings['audioProvider']): boolean {
+  return (
+    provider === 'gemini-audio-vad' ||
+    provider === 'groq-whisper' ||
+    provider === 'openai-whisper'
+  );
+}
+
+function hasAudioPipelineRelevantChange(
+  prev: SubPulseSettings | null,
+  next: SubPulseSettings,
+  prevCtx: PageContextInfo | null,
+  nextCtx: PageContextInfo | null,
+): boolean {
+  if (!prev) {
+    return true;
+  }
+  const usesVadSegments = isVadSegmentProvider(next.audioProvider);
+  const usesVadPause =
+    usesVadSegments ||
+    next.audioProvider === 'gemini-live' ||
+    next.audioProvider === 'deepgram-live';
+  const usesVadMax = usesVadSegments || next.audioProvider === 'gemini-live';
+  return (
+    prev.audioProvider !== next.audioProvider ||
+    prev.textTranslator !== next.textTranslator ||
+    prev.sourceLang !== next.sourceLang ||
+    prev.targetLang !== next.targetLang ||
+    prev.muteTabAudio !== next.muteTabAudio ||
+    (usesVadPause && prev.vadPauseMs !== next.vadPauseMs) ||
+    (usesVadMax && prev.vadMaxSegmentMs !== next.vadMaxSegmentMs) ||
+    (usesVadSegments && prev.backpressureMax !== next.backpressureMax) ||
+    prev.localHost !== next.localHost ||
+    prev.localPort !== next.localPort ||
+    prev.geminiLiveModel !== next.geminiLiveModel ||
+    prev.geminiFlashModel !== next.geminiFlashModel ||
+    prev.groqWhisperModel !== next.groqWhisperModel ||
+    prev.openaiWhisperModel !== next.openaiWhisperModel ||
+    prev.localWhisperModel !== next.localWhisperModel ||
+    prev.promptPreset !== next.promptPreset ||
+    prev.customSystemPrompt !== next.customSystemPrompt ||
+    prev.glossaryText !== next.glossaryText ||
+    prev.autoPageContext !== next.autoPageContext ||
+    prev.contextWindowSize !== next.contextWindowSize ||
+    JSON.stringify(prev.keys) !== JSON.stringify(next.keys) ||
+    JSON.stringify(prevCtx ?? null) !== JSON.stringify(nextCtx ?? null)
+  );
 }
 
 function resolveTranslatorMeta(settings: SubPulseSettings): {
@@ -145,6 +212,168 @@ export function createBackgroundController(
   const tabStates = new Map<number, TabState>();
   let capturingTabId: number | null = null;
   let fallbackAudioFrameTabId: number | null = null;
+  let lastOffscreenSettings: SubPulseSettings | null = null;
+  let lastOffscreenPageContext: PageContextInfo | null = null;
+  let settingsSwapGeneration = 0;
+  let captureLifecycleChain: Promise<void> = Promise.resolve();
+  const removedTabIds = new Set<number>();
+
+  function runSerializedCapture<T>(fn: () => Promise<T>): Promise<T> {
+    const next = captureLifecycleChain.then(fn, fn);
+    captureLifecycleChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  async function reconcileCaptureState(): Promise<void> {
+    if (capturingTabId !== null || !deps.getOffscreenState) {
+      return;
+    }
+    const offState = await deps.getOffscreenState().catch(() => null);
+    if (!offState?.capturing || offState.tabId <= 0) {
+      return;
+    }
+    capturingTabId = offState.tabId;
+    const state = ensureTabState(offState.tabId);
+    if (state.telemetryMode === 'IDLE') {
+      const settings = await deps.loadSettings().catch(() => null);
+      state.telemetryMode =
+        settings?.audioProvider === 'local-companion' ? 'LOCAL' : 'LIVE';
+    }
+  }
+
+  async function emitHudMessage(tabId: number, msg: RuntimeMessage): Promise<void> {
+    const targetFrame = resolveHudTargetFrameId(tabId);
+    if (targetFrame !== null) {
+      await deps.sendToFrame(tabId, targetFrame, msg).catch(() => {});
+    } else {
+      await deps.sendToTabAll(tabId, msg).catch(() => {});
+    }
+  }
+
+  async function applyOffscreenSettingsUpdate(
+    targetTabId: number,
+    next: SubPulseSettings,
+    activeCtx: PageContextInfo | null,
+  ): Promise<void> {
+    const state = ensureTabState(targetTabId);
+    if (!hasConfiguredAudioKey(next)) {
+      await stopCaptureInternal(targetTabId);
+      state.telemetryMode = 'AUTH_REQUIRED';
+      state.lastError =
+        'Vui lòng nhập API key hoặc Companion token trong Cài đặt trước khi chuyển sang engine này.';
+      await deps.setBadge(targetTabId, 'KEY').catch(() => {});
+      await emitHudMessage(targetTabId, {
+        type: 'HUD_SUBTITLE_EVENT',
+        payload: {
+          stableText: '',
+          unstableText: '',
+          originalText: '',
+          telemetryMode: 'AUTH_REQUIRED',
+          latencyMs: null,
+          statusMessage: state.lastError,
+        },
+      });
+      return;
+    }
+
+    if (
+      !hasAudioPipelineRelevantChange(
+        lastOffscreenSettings,
+        next,
+        lastOffscreenPageContext,
+        activeCtx,
+      )
+    ) {
+      return;
+    }
+
+    const prevProvider = lastOffscreenSettings?.audioProvider ?? null;
+    const swapGen = ++settingsSwapGeneration;
+    try {
+      const result = await deps.updateOffscreenSettings(next, activeCtx);
+      if (swapGen !== settingsSwapGeneration || capturingTabId !== targetTabId) {
+        return;
+      }
+      if (result && !result.ok) {
+        lastOffscreenSettings = null;
+        lastOffscreenPageContext = null;
+        const failureCode = result.code ?? 'CONNECTION_ERROR';
+        const message =
+          result.error ?? 'Không thể chuyển đổi engine âm thanh trong phiên hiện tại.';
+        if (failureCode === 'AUTH_REQUIRED') {
+          await stopCaptureInternal(targetTabId);
+          state.telemetryMode = 'AUTH_REQUIRED';
+          state.lastError = message;
+          await deps.setBadge(targetTabId, 'KEY').catch(() => {});
+        } else {
+          state.telemetryMode = 'RECONNECTING';
+          state.lastError = message;
+          await deps.setBadge(targetTabId, 'ERR').catch(() => {});
+        }
+        await emitHudMessage(targetTabId, {
+          type: 'HUD_SUBTITLE_EVENT',
+          payload: {
+            stableText: '',
+            unstableText: '',
+            originalText: '',
+            telemetryMode: state.telemetryMode,
+            latencyMs: null,
+            statusMessage: message,
+          },
+        });
+        return;
+      }
+
+      lastOffscreenSettings = next;
+      lastOffscreenPageContext = activeCtx;
+      const nextTelemetry: HudTelemetryMode =
+        next.audioProvider === 'local-companion' ? 'LOCAL' : 'LIVE';
+      state.telemetryMode = nextTelemetry;
+      state.lastError = null;
+      await deps
+        .setBadge(targetTabId, nextTelemetry === 'LOCAL' ? 'LOC' : 'LIVE')
+        .catch(() => {});
+      if (prevProvider !== null && prevProvider !== next.audioProvider) {
+        await emitHudMessage(targetTabId, {
+          type: 'HUD_SUBTITLE_EVENT',
+          payload: {
+            stableText: '',
+            unstableText: '',
+            originalText: '',
+            telemetryMode: nextTelemetry,
+            latencyMs: null,
+          },
+        });
+      }
+    } catch (err: unknown) {
+      if (swapGen !== settingsSwapGeneration || capturingTabId !== targetTabId) {
+        return;
+      }
+      lastOffscreenSettings = null;
+      lastOffscreenPageContext = null;
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Không thể cập nhật cài đặt cho bộ thu âm thanh.';
+      state.telemetryMode = 'RECONNECTING';
+      state.lastError = message;
+      await deps.setBadge(targetTabId, 'ERR').catch(() => {});
+      await emitHudMessage(targetTabId, {
+        type: 'HUD_SUBTITLE_EVENT',
+        payload: {
+          stableText: '',
+          unstableText: '',
+          originalText: '',
+          telemetryMode: 'RECONNECTING',
+          latencyMs: null,
+          statusMessage: message,
+        },
+      });
+    }
+  }
 
   function resolveHudTargetFrameId(tabId: number): number | null {
     return (
@@ -236,11 +465,17 @@ export function createBackgroundController(
       return;
     }
     const stoppedTab = capturingTabId;
+    settingsSwapGeneration += 1;
     capturingTabId = null;
+    lastOffscreenSettings = null;
+    lastOffscreenPageContext = null;
     const hadFallback = fallbackAudioFrameTabId === stoppedTab;
     fallbackAudioFrameTabId = null;
     await deps.stopOffscreenCapture().catch(() => {});
     const state = ensureTabState(stoppedTab);
+    const liveFlags = arbiter.getTabMediaFlags(stoppedTab);
+    state.hasVideo = liveFlags.hasVideo;
+    state.hasSubtitles = liveFlags.hasSubtitles;
     state.telemetryMode = state.hasSubtitles ? 'SUB' : 'IDLE';
     state.latencyMs = null;
     state.lastError = null;
@@ -273,6 +508,136 @@ export function createBackgroundController(
     }
   }
 
+  const recentCommandTimestamps = new Map<string, number>();
+  const COMMAND_DEDUPE_MS = 120;
+  const fallbackHudRevealTabIds = new Set<number>();
+  const reportedTabs = new Set<number>();
+
+  async function handleUpdateSettingsInternal(
+    patch: Partial<Omit<SubPulseSettings, 'keys'>>,
+    senderTabId?: number,
+  ): Promise<SubPulseSettings> {
+    await reconcileCaptureState();
+    const current = await deps.loadSettings();
+    const safePatch = Object.fromEntries(
+      Object.entries(patch).filter(([key]) => key !== 'keys'),
+    );
+    const next = await deps.saveSettings(
+      sanitizeSettings({ ...current, ...safePatch }),
+    );
+    if (
+      patch.enabled === false &&
+      capturingTabId !== null &&
+      (senderTabId === undefined || senderTabId === capturingTabId)
+    ) {
+      await stopCaptureInternal(capturingTabId);
+    } else if (capturingTabId !== null) {
+      const activeCtx = next.autoPageContext
+        ? ensureTabState(capturingTabId).pageContext
+        : null;
+      await applyOffscreenSettingsUpdate(capturingTabId, next, activeCtx);
+    }
+    if (senderTabId !== undefined) {
+      await deps
+        .sendToTabAll(senderTabId, {
+          type: 'HUD_SETTINGS_UPDATE',
+          snapshot: toContentSettingsSnapshot(next),
+        })
+        .catch(() => {});
+    }
+    return next;
+  }
+
+  async function handleSetHudVisibilityInternal(
+    tabId: number,
+    visible: boolean,
+    reveal = true,
+  ): Promise<SetHudVisibilityResponse> {
+    await handleUpdateSettingsInternal({ hudVisible: visible }, tabId > 0 ? tabId : undefined);
+    if (!visible) {
+      fallbackHudRevealTabIds.delete(tabId);
+      return { ok: true, hudVisible: false };
+    }
+    if (tabId <= 0) {
+      return {
+        ok: false,
+        hudVisible: true,
+        error: 'Không tìm thấy tab đang mở để hiển thị HUD.',
+      };
+    }
+    if (deps.ensureTabInjected) {
+      const injected = await deps.ensureTabInjected(tabId);
+      if (!injected.ok) {
+        return {
+          ok: false,
+          hudVisible: true,
+          error:
+            injected.error ??
+            'Trang hiện tại không hỗ trợ hiển thị HUD. Hãy mở một trang web (ví dụ YouTube).',
+        };
+      }
+    }
+
+    const activeFrame = arbiter.getActiveFrameId(tabId);
+    const targetFrame = activeFrame ?? 0;
+    if (activeFrame === null) {
+      fallbackHudRevealTabIds.add(tabId);
+      await deps
+        .sendToFrame(tabId, 0, {
+          type: 'HUD_SET_ACTIVE',
+          active: true,
+        })
+        .catch(() => {});
+      await deps
+        .sendToTabAll(tabId, {
+          type: 'REQUEST_FRAME_REPORT',
+        })
+        .catch(() => {});
+    }
+    if (reveal) {
+      await deps
+        .sendToFrame(tabId, targetFrame, {
+          type: 'HUD_REVEAL',
+          toastText: 'HUD đã bật · Sẵn sàng dịch',
+        })
+        .catch(() => {});
+    }
+    return { ok: true, hudVisible: true };
+  }
+
+  async function applyCommand(
+    tabId: number,
+    command: ShortcutCommandName,
+  ): Promise<SubPulseSettings | null> {
+    const dedupeKey = `${tabId}:${command}`;
+    const now = Date.now();
+    const lastAt = recentCommandTimestamps.get(dedupeKey) ?? 0;
+    if (now - lastAt < COMMAND_DEDUPE_MS) {
+      return null;
+    }
+    recentCommandTimestamps.set(dedupeKey, now);
+
+    const current = await deps.loadSettings();
+    if (command === 'toggle-hud') {
+      const nextVisible = !current.hudVisible;
+      await handleSetHudVisibilityInternal(tabId, nextVisible, nextVisible);
+      return deps.loadSettings();
+    }
+    let patch: Partial<Omit<SubPulseSettings, 'keys'>>;
+    switch (command) {
+      case 'toggle-translation':
+        patch = { enabled: !current.enabled };
+        break;
+      case 'toggle-bilingual':
+        patch = { bilingual: !current.bilingual };
+        break;
+      case 'toggle-lock':
+        patch = { hudLocked: !current.hudLocked };
+        break;
+    }
+    return handleUpdateSettingsInternal(patch, tabId);
+  }
+
   return {
     async handleFrameReport(
       tabId: number,
@@ -281,9 +646,13 @@ export function createBackgroundController(
       framePageContext?: PageContextInfo | null,
       tabPageContext?: PageContextInfo | null,
     ): Promise<void> {
+      reportedTabs.add(tabId);
       const state = ensureTabState(tabId);
-      state.hasVideo = state.hasVideo || report.hasVideo;
-      state.hasSubtitles = state.hasSubtitles || report.hasSubtitles;
+      const decision = arbiter.updateFrame(tabId, frameId, report);
+      const liveFlags = arbiter.getTabMediaFlags(tabId);
+      state.hasVideo = liveFlags.hasVideo;
+      state.hasSubtitles = liveFlags.hasSubtitles;
+
       const mergedPage = mergePageContext(
         framePageContext,
         mergePageContext(tabPageContext, state.pageContext),
@@ -293,19 +662,40 @@ export function createBackgroundController(
       }
       if (
         capturingTabId !== tabId &&
-        report.hasSubtitles &&
+        liveFlags.hasSubtitles &&
         (state.telemetryMode === 'IDLE' || state.telemetryMode === 'RECONNECTING')
       ) {
         state.telemetryMode = 'SUB';
         state.latencyMs = 0;
         state.lastError = null;
         await deps.setBadge(tabId, 'SUB').catch(() => {});
+      } else if (
+        capturingTabId !== tabId &&
+        !liveFlags.hasSubtitles &&
+        state.telemetryMode === 'SUB'
+      ) {
+        state.telemetryMode = 'IDLE';
+        state.latencyMs = null;
+        await deps.setBadge(tabId, '').catch(() => {});
       }
 
-      const decision = arbiter.updateFrame(tabId, frameId, report);
-      if (fallbackAudioFrameTabId === tabId) {
+      if (capturingTabId === tabId && decision.activeFrameId === null) {
+        fallbackAudioFrameTabId = tabId;
+        await deps
+          .sendToFrame(tabId, 0, {
+            type: 'HUD_SET_ACTIVE',
+            active: true,
+          })
+          .catch(() => {});
+        return;
+      }
+
+      if (fallbackAudioFrameTabId === tabId || fallbackHudRevealTabIds.has(tabId)) {
         if (decision.activeFrameId !== null) {
-          fallbackAudioFrameTabId = null;
+          if (fallbackAudioFrameTabId === tabId) {
+            fallbackAudioFrameTabId = null;
+          }
+          fallbackHudRevealTabIds.delete(tabId);
           const prev =
             decision.activeFrameId !== 0 &&
             (!decision.changed || decision.previousFrameId === null)
@@ -329,20 +719,133 @@ export function createBackgroundController(
         fallbackAudioFrameTabId = null;
       }
       const decision = arbiter.removeFrame(tabId, frameId);
+      const state = tabStates.get(tabId);
+      if (state) {
+        const liveFlags = arbiter.getTabMediaFlags(tabId);
+        state.hasVideo = liveFlags.hasVideo;
+        state.hasSubtitles = liveFlags.hasSubtitles;
+        if (
+          capturingTabId !== tabId &&
+          !liveFlags.hasSubtitles &&
+          state.telemetryMode === 'SUB'
+        ) {
+          state.telemetryMode = 'IDLE';
+          state.latencyMs = null;
+          await deps.setBadge(tabId, '').catch(() => {});
+        }
+      }
       if (decision.changed) {
         await syncActiveFrame(tabId, decision.previousFrameId, decision.activeFrameId);
       }
     },
 
     async handleTabRemoved(tabId: number): Promise<void> {
-      if (fallbackAudioFrameTabId === tabId) {
-        fallbackAudioFrameTabId = null;
+      removedTabIds.add(tabId);
+      fallbackHudRevealTabIds.delete(tabId);
+      reportedTabs.delete(tabId);
+      return runSerializedCapture(async () => {
+        await reconcileCaptureState();
+        if (fallbackAudioFrameTabId === tabId) {
+          fallbackAudioFrameTabId = null;
+        }
+        if (capturingTabId === tabId) {
+          await stopCaptureInternal(tabId);
+        }
+        arbiter.removeTab(tabId);
+        tabStates.delete(tabId);
+      });
+    },
+
+    async handleTabNavigated(tabId: number, url?: string): Promise<void> {
+      fallbackHudRevealTabIds.delete(tabId);
+      reportedTabs.delete(tabId);
+      return runSerializedCapture(async () => {
+        await reconcileCaptureState();
+        arbiter.removeTab(tabId);
+        const state = ensureTabState(tabId);
+        state.hasVideo = false;
+        state.hasSubtitles = false;
+        state.pageContext = null;
+        state.lastError = null;
+
+        if (capturingTabId === tabId) {
+          if (url !== undefined && !isInjectableWebUrl(url)) {
+            await stopCaptureInternal(tabId);
+            return;
+          }
+          fallbackAudioFrameTabId = tabId;
+          await deps
+            .setBadge(tabId, state.telemetryMode === 'LOCAL' ? 'LOC' : 'LIVE')
+            .catch(() => {});
+          return;
+        }
+
+        if (fallbackAudioFrameTabId === tabId) {
+          fallbackAudioFrameTabId = null;
+        }
+        state.telemetryMode = 'IDLE';
+        state.latencyMs = null;
+        await deps.setBadge(tabId, '').catch(() => {});
+      });
+    },
+
+    async handleTabLoadComplete(tabId: number, url?: string): Promise<void> {
+      return runSerializedCapture(async () => {
+        await reconcileCaptureState();
+        if (capturingTabId !== tabId) {
+          return;
+        }
+        if (url !== undefined && !isInjectableWebUrl(url)) {
+          await stopCaptureInternal(tabId);
+          return;
+        }
+
+        const state = ensureTabState(tabId);
+        const settings = await deps.loadSettings().catch(() => null);
+        if (settings?.autoPageContext && deps.getTabPageContext) {
+          const tabCtx = await deps.getTabPageContext(tabId).catch(() => null);
+          const cleanCtx = sanitizePageContext(tabCtx);
+          if (cleanCtx) {
+            state.pageContext = cleanCtx;
+            await applyOffscreenSettingsUpdate(tabId, settings, cleanCtx);
+          }
+        }
+
+        const activeFrame = arbiter.getActiveFrameId(tabId);
+        const targetFrame = activeFrame ?? 0;
+        if (activeFrame === null) {
+          fallbackAudioFrameTabId = tabId;
+        }
+        await deps
+          .sendToFrame(tabId, targetFrame, {
+            type: 'HUD_SET_ACTIVE',
+            active: true,
+          })
+          .catch(() => {});
+        await deps
+          .sendToFrame(tabId, targetFrame, {
+            type: 'HUD_SUBTITLE_EVENT',
+            payload: {
+              stableText: '',
+              unstableText: '',
+              originalText: '',
+              telemetryMode: state.telemetryMode,
+              latencyMs: state.latencyMs,
+            },
+          })
+          .catch(() => {});
+      });
+    },
+
+    async handleTabUrlChanged(tabId: number, url?: string): Promise<void> {
+      await reconcileCaptureState();
+      const state = tabStates.get(tabId);
+      if (state) {
+        state.pageContext = null;
       }
-      if (capturingTabId === tabId) {
+      if (capturingTabId === tabId && url !== undefined && !isInjectableWebUrl(url)) {
         await stopCaptureInternal(tabId);
       }
-      arbiter.removeTab(tabId);
-      tabStates.delete(tabId);
     },
 
     async handleTranslateBatch(
@@ -481,103 +984,127 @@ export function createBackgroundController(
     },
 
     async handleStartCapture(tabId: number): Promise<TabStatusResponse> {
-      const state = ensureTabState(tabId);
-      const settings = await deps.loadSettings();
-
-      if (!hasConfiguredAudioKey(settings)) {
-        state.telemetryMode = 'AUTH_REQUIRED';
-        state.lastError =
-          'Vui lòng nhập API key hoặc Companion token trong Cài đặt trước khi bật Audio Live.';
-        await deps
-          .sendToTabAll(tabId, {
-            type: 'HUD_SUBTITLE_EVENT',
-            payload: {
-              stableText: '',
-              unstableText: '',
-              originalText: '',
-              telemetryMode: 'AUTH_REQUIRED',
-              latencyMs: null,
-              statusMessage: state.lastError,
-            },
-          })
-          .catch(() => {});
-        return toStatusResponse(tabId);
-      }
-
-      if (capturingTabId !== null && capturingTabId !== tabId) {
-        await stopCaptureInternal(capturingTabId);
-      }
-
-      try {
-        await deps.ensureOffscreenDocument();
-        const streamId = await deps.getMediaStreamId(tabId);
-        const tabCtx = deps.getTabPageContext
-          ? await deps.getTabPageContext(tabId).catch(() => null)
-          : null;
-        const resolvedPageContext = settings.autoPageContext
-          ? mergePageContext(tabCtx, state.pageContext)
-          : null;
-        if (resolvedPageContext) {
-          state.pageContext = resolvedPageContext;
+      removedTabIds.delete(tabId);
+      return runSerializedCapture(async () => {
+        if (removedTabIds.has(tabId)) {
+          return toStatusResponse(tabId);
         }
-        const startResult = await deps.startOffscreenCapture(
-          streamId,
-          tabId,
-          settings,
-          resolvedPageContext,
-        );
-        if (!startResult.ok) {
-          const failureCode = startResult.code ?? 'CAPTURE_ERROR';
-          state.telemetryMode =
-            failureCode === 'AUTH_REQUIRED' ? 'AUTH_REQUIRED' : 'RECONNECTING';
+        await reconcileCaptureState();
+        const state = ensureTabState(tabId);
+        const settings = await deps.loadSettings();
+
+        if (!hasConfiguredAudioKey(settings)) {
+          if (capturingTabId === tabId) {
+            await stopCaptureInternal(tabId);
+          }
+          state.telemetryMode = 'AUTH_REQUIRED';
           state.lastError =
-            startResult.error ?? 'Offscreen audio pipeline rejected start request.';
+            'Vui lòng nhập API key hoặc Companion token trong Cài đặt trước khi bật Audio Live.';
+          await deps.setBadge(tabId, 'KEY').catch(() => {});
           await deps
-            .setBadge(tabId, failureCode === 'AUTH_REQUIRED' ? 'KEY' : 'ERR')
+            .sendToTabAll(tabId, {
+              type: 'HUD_SUBTITLE_EVENT',
+              payload: {
+                stableText: '',
+                unstableText: '',
+                originalText: '',
+                telemetryMode: 'AUTH_REQUIRED',
+                latencyMs: null,
+                statusMessage: state.lastError,
+              },
+            })
             .catch(() => {});
           return toStatusResponse(tabId);
         }
-        capturingTabId = tabId;
-        state.lastError = null;
-        state.telemetryMode =
-          settings.audioProvider === 'local-companion' ? 'LOCAL' : 'LIVE';
-        await deps
-          .setBadge(tabId, state.telemetryMode === 'LOCAL' ? 'LOC' : 'LIVE')
-          .catch(() => {});
-        const activeFrame = arbiter.getActiveFrameId(tabId);
-        if (activeFrame !== null) {
-          fallbackAudioFrameTabId = null;
-          await deps
-            .sendToFrame(tabId, activeFrame, {
-              type: 'HUD_SET_ACTIVE',
-              active: true,
-            })
-            .catch(() => {});
-        } else {
-          fallbackAudioFrameTabId = tabId;
-          await deps
-            .sendToFrame(tabId, 0, {
-              type: 'HUD_SET_ACTIVE',
-              active: true,
-            })
-            .catch(() => {});
-        }
-      } catch (err: unknown) {
-        capturingTabId = null;
-        state.telemetryMode = 'RECONNECTING';
-        state.lastError =
-          err instanceof Error
-            ? err.message
-            : 'Không thể khởi tạo thu âm tab (kiểm tra thao tác activeTab).';
-      }
 
-      return toStatusResponse(tabId);
+        if (capturingTabId !== null) {
+          await stopCaptureInternal(capturingTabId);
+        }
+
+        try {
+          await deps.ensureOffscreenDocument();
+          const streamId = await deps.getMediaStreamId(tabId);
+          const tabCtx = deps.getTabPageContext
+            ? await deps.getTabPageContext(tabId).catch(() => null)
+            : null;
+          const resolvedPageContext = settings.autoPageContext
+            ? mergePageContext(tabCtx, state.pageContext)
+            : null;
+          if (resolvedPageContext) {
+            state.pageContext = resolvedPageContext;
+          }
+          const startResult = await deps.startOffscreenCapture(
+            streamId,
+            tabId,
+            settings,
+            resolvedPageContext,
+          );
+          if (!startResult.ok) {
+            await deps.stopOffscreenCapture().catch(() => {});
+            const failureCode = startResult.code ?? 'CAPTURE_ERROR';
+            state.telemetryMode =
+              failureCode === 'AUTH_REQUIRED' ? 'AUTH_REQUIRED' : 'RECONNECTING';
+            state.lastError =
+              startResult.error ?? 'Offscreen audio pipeline rejected start request.';
+            await deps
+              .setBadge(tabId, failureCode === 'AUTH_REQUIRED' ? 'KEY' : 'ERR')
+              .catch(() => {});
+            return toStatusResponse(tabId);
+          }
+          if (removedTabIds.has(tabId)) {
+            await deps.stopOffscreenCapture().catch(() => {});
+            return toStatusResponse(tabId);
+          }
+          capturingTabId = tabId;
+          lastOffscreenSettings = settings;
+          lastOffscreenPageContext = resolvedPageContext;
+          state.lastError = null;
+          state.telemetryMode =
+            settings.audioProvider === 'local-companion' ? 'LOCAL' : 'LIVE';
+          await deps
+            .setBadge(tabId, state.telemetryMode === 'LOCAL' ? 'LOC' : 'LIVE')
+            .catch(() => {});
+          const activeFrame = arbiter.getActiveFrameId(tabId);
+          if (activeFrame !== null) {
+            fallbackAudioFrameTabId = null;
+            await deps
+              .sendToFrame(tabId, activeFrame, {
+                type: 'HUD_SET_ACTIVE',
+                active: true,
+              })
+              .catch(() => {});
+          } else {
+            fallbackAudioFrameTabId = tabId;
+            await deps
+              .sendToFrame(tabId, 0, {
+                type: 'HUD_SET_ACTIVE',
+                active: true,
+              })
+              .catch(() => {});
+          }
+        } catch (err: unknown) {
+          capturingTabId = null;
+          lastOffscreenSettings = null;
+          lastOffscreenPageContext = null;
+          await deps.stopOffscreenCapture().catch(() => {});
+          state.telemetryMode = 'RECONNECTING';
+          state.lastError =
+            err instanceof Error
+              ? err.message
+              : 'Không thể khởi tạo thu âm tab (kiểm tra thao tác activeTab).';
+        }
+
+        return toStatusResponse(tabId);
+      });
     },
 
     async handleStopCapture(tabId?: number): Promise<TabStatusResponse> {
-      const targetTab = tabId ?? capturingTabId ?? 0;
-      await stopCaptureInternal(tabId);
-      return toStatusResponse(targetTab);
+      return runSerializedCapture(async () => {
+        await reconcileCaptureState();
+        const targetTab = tabId ?? capturingTabId ?? 0;
+        await stopCaptureInternal(tabId);
+        return toStatusResponse(targetTab);
+      });
     },
 
     async handleOffscreenEvent(
@@ -614,19 +1141,38 @@ export function createBackgroundController(
       code: 'AUTH_REQUIRED' | 'CONNECTION_ERROR' | 'CAPTURE_ERROR',
       message: string,
     ): Promise<void> {
-      if (code === 'AUTH_REQUIRED' && capturingTabId === tabId) {
+      await reconcileCaptureState();
+      if (
+        (code === 'AUTH_REQUIRED' || code === 'CAPTURE_ERROR') &&
+        capturingTabId === tabId
+      ) {
+        settingsSwapGeneration += 1;
         capturingTabId = null;
+        fallbackAudioFrameTabId = null;
+        lastOffscreenSettings = null;
+        lastOffscreenPageContext = null;
         await deps.stopOffscreenCapture().catch(() => {});
       }
       const state = ensureTabState(tabId);
-      state.telemetryMode =
-        code === 'AUTH_REQUIRED' ? 'AUTH_REQUIRED' : 'RECONNECTING';
-      state.lastError = message;
-      await deps
-        .setBadge(tabId, code === 'AUTH_REQUIRED' ? 'KEY' : 'ERR')
-        .catch(() => {});
+      if (code === 'CAPTURE_ERROR') {
+        const liveFlags = arbiter.getTabMediaFlags(tabId);
+        state.hasVideo = liveFlags.hasVideo;
+        state.hasSubtitles = liveFlags.hasSubtitles;
+        state.telemetryMode = liveFlags.hasSubtitles ? 'SUB' : 'IDLE';
+        state.latencyMs = null;
+        state.lastError = message;
+        await deps
+          .setBadge(tabId, liveFlags.hasSubtitles ? 'SUB' : '')
+          .catch(() => {});
+      } else {
+        state.telemetryMode =
+          code === 'AUTH_REQUIRED' ? 'AUTH_REQUIRED' : 'RECONNECTING';
+        state.lastError = message;
+        await deps
+          .setBadge(tabId, code === 'AUTH_REQUIRED' ? 'KEY' : 'ERR')
+          .catch(() => {});
+      }
 
-      const targetFrame = resolveHudTargetFrameId(tabId);
       const notifyMsg: RuntimeMessage = {
         type: 'HUD_SUBTITLE_EVENT',
         payload: {
@@ -638,48 +1184,18 @@ export function createBackgroundController(
           statusMessage: message,
         },
       };
-      if (targetFrame !== null) {
-        await deps.sendToFrame(tabId, targetFrame, notifyMsg).catch(() => {});
-      } else {
-        await deps.sendToTabAll(tabId, notifyMsg).catch(() => {});
-      }
+      await emitHudMessage(tabId, notifyMsg);
     },
 
     async handleUpdateSettings(
       patch: Partial<Omit<SubPulseSettings, 'keys'>>,
       senderTabId?: number,
     ): Promise<SubPulseSettings> {
-      const current = await deps.loadSettings();
-      const safePatch = Object.fromEntries(
-        Object.entries(patch).filter(([key]) => key !== 'keys'),
-      );
-      const next = await deps.saveSettings(
-        sanitizeSettings({ ...current, ...safePatch }),
-      );
-      if (
-        patch.enabled === false &&
-        capturingTabId !== null &&
-        (senderTabId === undefined || senderTabId === capturingTabId)
-      ) {
-        await stopCaptureInternal(capturingTabId);
-      } else if (capturingTabId !== null) {
-        const activeCtx = next.autoPageContext
-          ? ensureTabState(capturingTabId).pageContext
-          : null;
-        await deps.updateOffscreenSettings(next, activeCtx).catch(() => {});
-      }
-      if (senderTabId !== undefined) {
-        await deps
-          .sendToTabAll(senderTabId, {
-            type: 'HUD_SETTINGS_UPDATE',
-            snapshot: toContentSettingsSnapshot(next),
-          })
-          .catch(() => {});
-      }
-      return next;
+      return handleUpdateSettingsInternal(patch, senderTabId);
     },
 
     async handleExternalSettingsUpdate(next: SubPulseSettings): Promise<void> {
+      await reconcileCaptureState();
       if (capturingTabId === null) {
         return;
       }
@@ -698,21 +1214,22 @@ export function createBackgroundController(
           state.pageContext = activeCtx;
         }
       }
-      await deps.updateOffscreenSettings(next, activeCtx).catch(() => {});
+      await applyOffscreenSettingsUpdate(capturingTabId, next, activeCtx);
     },
 
     async handleCommand(
       tabId: number,
-      command:
-        | 'toggle-translation'
-        | 'toggle-bilingual'
-        | 'toggle-hud'
-        | 'toggle-lock',
+      command: ShortcutCommandName,
     ): Promise<void> {
-      await deps.sendToTabAll(tabId, {
-        type: 'HUD_COMMAND',
-        command,
-      });
+      await applyCommand(tabId, command);
+    },
+
+    async handleSetHudVisibility(
+      tabId: number,
+      visible: boolean,
+      reveal = true,
+    ): Promise<SetHudVisibilityResponse> {
+      return handleSetHudVisibilityInternal(tabId, visible, reveal);
     },
 
     async handleClearTranslationCache(): Promise<{ readonly ok: boolean }> {
@@ -728,7 +1245,16 @@ export function createBackgroundController(
       }
     },
 
+    hasReportedFrames(tabId: number): boolean {
+      return reportedTabs.has(tabId);
+    },
+
     getTabStatus(tabId: number): TabStatusResponse {
+      return toStatusResponse(tabId);
+    },
+
+    async getTabStatusAsync(tabId: number): Promise<TabStatusResponse> {
+      await reconcileCaptureState();
       return toStatusResponse(tabId);
     },
   };

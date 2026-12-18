@@ -621,4 +621,78 @@ describe('page-hook', () => {
       },
     ]);
   });
+
+  it('ignores video/audio media segments matching subtitle keywords, drops stale video fetch responses after SPA nav, and skips stale ytInitialPlayerResponse for different videoId', async () => {
+    let resolveSlowVtt!: (res: Response) => void;
+    const fetchedUrls: string[] = [];
+
+    window.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      fetchedUrls.push(url);
+      if (url.includes('video-caption-seg.m4s')) {
+        return Promise.resolve(
+          new Response(new Uint8Array([0, 1, 2, 3]), {
+            status: 200,
+            headers: { 'content-type': 'video/mp4' },
+          }),
+        );
+      }
+      if (url.includes('slow-video1.vtt')) {
+        return new Promise<Response>((res) => {
+          resolveSlowVtt = res;
+        });
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({ events: [{ tStartMs: 0, dDurationMs: 1000, segs: [{ utf8: 'Old' }] }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+    });
+
+    Reflect.set(window, 'ytInitialPlayerResponse', {
+      videoDetails: { videoId: 'init' },
+      captions: {
+        playerCaptionsTracklistRenderer: {
+          captionTracks: [
+            { baseUrl: 'https://www.youtube.com/api/timedtext?v=init&lang=en' },
+          ],
+        },
+      },
+    });
+
+    await installPageHook();
+
+    // 1. Video chunk with "caption" in URL MUST NOT be emitted as subtitle payload
+    await window.fetch('https://cdn.example/video-caption-seg.m4s');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(getSubpulseMessages()).toHaveLength(0);
+
+    // 2. Start slow subtitle fetch on video 1, then SPA navigate to video 2 before response returns
+    const slowPromise = window.fetch('https://cdn.example/slow-video1.vtt');
+    history.pushState(null, '', '/watch?v=second_video');
+    resolveSlowVtt(
+      new Response('WEBVTT\n\n00:01.000 --> 00:03.000\nStale video 1 cue', {
+        status: 200,
+        headers: { 'content-type': 'text/vtt' },
+      }),
+    );
+    await slowPromise;
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Only VIDEO_NAVIGATION should have been posted; stale video 1 VTT must be dropped
+    expect(getSubpulseMessages()).toEqual([
+      {
+        source: 'subpulse-page-hook',
+        type: 'VIDEO_NAVIGATION',
+        url: window.location.href,
+      },
+    ]);
+
+    // 3. REPLAY_SUBTITLES on video 2 MUST NOT probe stale ytInitialPlayerResponse belonging to videoId="init"
+    const fetchCountBeforeReplay = fetchedUrls.length;
+    dispatchReplayRequest();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(fetchedUrls.length).toBe(fetchCountBeforeReplay);
+  });
 });

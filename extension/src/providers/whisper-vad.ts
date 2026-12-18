@@ -76,7 +76,10 @@ export function createWhisperVadAdapter(
   let callbacks: AudioAdapterCallbacks | null = null;
   let closed = false;
   let recentContextPairs: BilingualContextPair[] = [];
+  let activeController: AbortController | null = null;
   const contextWindowSize = config.translationContext?.contextWindowSize ?? 4;
+  const trimmedApiKey = config.apiKey.trim();
+  const requestTimeoutMs = 15_000;
 
   const endpoint =
     config.providerId === 'groq-whisper'
@@ -87,6 +90,9 @@ export function createWhisperVadAdapter(
   const model = config.model?.trim() || fallbackModel;
 
   function emit(ev: ProviderEvent): void {
+    if (closed) {
+      return;
+    }
     callbacks?.onEvent(ev);
   }
 
@@ -97,7 +103,7 @@ export function createWhisperVadAdapter(
     async connect(nextCallbacks: AudioAdapterCallbacks): Promise<void> {
       callbacks = nextCallbacks;
       closed = false;
-      if (!config.apiKey.trim()) {
+      if (!trimmedApiKey) {
         emit({
           kind: 'error',
           code: 'AUTH_REQUIRED',
@@ -109,7 +115,7 @@ export function createWhisperVadAdapter(
     },
 
     async processVadSegment(segment: VadSegment): Promise<void> {
-      if (closed || !config.apiKey.trim()) {
+      if (closed || !trimmedApiKey) {
         return;
       }
 
@@ -132,67 +138,110 @@ export function createWhisperVadAdapter(
         form.append('prompt', prompt);
       }
 
-      const res = await fetchFn(endpoint, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${config.apiKey}` },
-        body: form,
-      });
+      const controller = new AbortController();
+      activeController = controller;
+      const timeoutId = setTimeout(() => controller.abort(), requestTimeoutMs);
 
-      if (res.status === 401 || res.status === 403) {
-        emit({
-          kind: 'error',
-          code: 'AUTH_REQUIRED',
-          message: `[SubPulse:WhisperVad] HTTP ${res.status} authentication rejected`,
+      try {
+        const res = await fetchFn(endpoint, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${trimmedApiKey}` },
+          body: form,
+          signal: controller.signal,
         });
-        return;
-      }
 
-      if (!res.ok) {
+        if (closed) {
+          return;
+        }
+
+        if (res.status === 401 || res.status === 403) {
+          emit({
+            kind: 'error',
+            code: 'AUTH_REQUIRED',
+            message: `[SubPulse:WhisperVad] HTTP ${res.status} authentication rejected`,
+          });
+          return;
+        }
+
+        if (!res.ok) {
+          emit({
+            kind: 'error',
+            code: 'CONNECTION_ERROR',
+            message: `[SubPulse:WhisperVad] Transcription HTTP ${res.status}`,
+          });
+          return;
+        }
+
+        const data: unknown = await res.json();
+        if (closed) {
+          return;
+        }
+        const rawText =
+          isRecord(data) && typeof data.text === 'string' ? data.text.trim() : '';
+
+        if (!rawText || isLikelyHallucination(rawText)) {
+          return;
+        }
+
+        const contextLines = recentContextPairs.map((p) => p.original);
+        const [translated] = await config.translator.translateBatch([rawText], {
+          sourceLang,
+          targetLang,
+          contextLines,
+          contextPairs: recentContextPairs,
+          translationContext: config.translationContext,
+          signal: controller.signal,
+        });
+        if (closed) {
+          return;
+        }
+
+        const finalTranslated = (translated || rawText).trim();
+        recentContextPairs = pushBilingualContext(
+          recentContextPairs,
+          { original: rawText, translated: finalTranslated },
+          contextWindowSize,
+        );
+        const latencyMs = Math.max(0, Math.round(nowFn() - segment.capturedAtMs));
+        emit({
+          kind: 'final',
+          originalText: rawText,
+          translatedText: finalTranslated,
+          latencyMs,
+          telemetryMode: 'LIVE',
+        });
+      } catch (err: unknown) {
+        if (closed) {
+          return;
+        }
+        if (err instanceof Error && err.name === 'AbortError') {
+          emit({
+            kind: 'error',
+            code: 'CONNECTION_ERROR',
+            message: '[SubPulse:WhisperVad] Transcription request timed out',
+          });
+          return;
+        }
         emit({
           kind: 'error',
           code: 'CONNECTION_ERROR',
-          message: `[SubPulse:WhisperVad] Transcription HTTP ${res.status}`,
+          message:
+            err instanceof Error
+              ? `[SubPulse:WhisperVad] ${err.message}`
+              : '[SubPulse:WhisperVad] Transcription request failed',
         });
-        return;
+      } finally {
+        clearTimeout(timeoutId);
+        if (activeController === controller) {
+          activeController = null;
+        }
       }
-
-      const data: unknown = await res.json();
-      const rawText =
-        isRecord(data) && typeof data.text === 'string' ? data.text.trim() : '';
-
-      if (!rawText || isLikelyHallucination(rawText) || closed) {
-        return;
-      }
-
-      const contextLines = recentContextPairs.map((p) => p.original);
-      const [translated] = await config.translator.translateBatch([rawText], {
-        sourceLang,
-        targetLang,
-        contextLines,
-        contextPairs: recentContextPairs,
-        translationContext: config.translationContext,
-      });
-      if (closed) {
-        return;
-      }
-
-      const finalTranslated = (translated || rawText).trim();
-      recentContextPairs = pushBilingualContext(
-        recentContextPairs,
-        { original: rawText, translated: finalTranslated },
-        contextWindowSize,
-      );
-      const latencyMs = Math.max(0, Math.round(nowFn() - segment.capturedAtMs));
-      emit({
-        kind: 'final',
-        originalText: rawText,
-        translatedText: finalTranslated,
-        latencyMs,
-        telemetryMode: 'LIVE',
-      });
     },
 
     updateLanguages(nextSource: string, nextTarget: string): void {
+      if (nextTarget !== targetLang) {
+        recentContextPairs = [];
+      }
       sourceLang = nextSource;
       targetLang = nextTarget;
     },
@@ -200,6 +249,8 @@ export function createWhisperVadAdapter(
     close(): void {
       closed = true;
       recentContextPairs = [];
+      activeController?.abort();
+      activeController = null;
     },
   };
 }

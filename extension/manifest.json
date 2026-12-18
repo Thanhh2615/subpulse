@@ -58,27 +58,15 @@
   ],
   "commands": {
     "toggle-translation": {
-      "suggested_key": {
-        "default": "Alt+T"
-      },
       "description": "Toggle live video translation on current tab"
     },
     "toggle-bilingual": {
-      "suggested_key": {
-        "default": "Alt+B"
-      },
       "description": "Toggle bilingual subtitle line in HUD"
     },
     "toggle-hud": {
-      "suggested_key": {
-        "default": "Alt+H"
-      },
       "description": "Show or hide SubPulse Cinema HUD"
     },
     "toggle-lock": {
-      "suggested_key": {
-        "default": "Alt+L"
-      },
       "description": "Lock or unlock HUD drag position"
     }
   }

@@ -162,6 +162,102 @@ body {
   gap: 8px;
 }
 
+.label-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.quick-prompt-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.prompt-dot {
+  display: none;
+  width: 3px;
+  height: 10px;
+  border-radius: 2px;
+  background-color: var(--accent);
+}
+
+.quick-prompt-toggle[data-has-prompt='true'] .prompt-dot {
+  display: inline-block;
+}
+
+.quick-prompt-drawer {
+  margin-top: 6px;
+  padding: 8px;
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  border: 1px solid var(--border-2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.quick-prompt-drawer[hidden] {
+  display: none;
+}
+
+.quick-textarea {
+  width: 100%;
+  min-height: 62px;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-2);
+  background: var(--input-bg);
+  color: var(--text-1);
+  font-family: inherit;
+  font-size: 11.5px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.quick-textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.quick-prompt-hint {
+  font-size: 11px;
+  color: var(--warn-text);
+  line-height: 1.35;
+}
+
+.quick-prompt-hint[hidden] {
+  display: none;
+}
+
+.quick-prompt-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.quick-prompt-meta {
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.quick-prompt-status {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ok-text);
+}
+
+.quick-prompt-status[hidden] {
+  display: none;
+}
+
+.quick-prompt-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .label-text {
   font-size: 12px;
   font-weight: 500;
@@ -195,10 +291,16 @@ body {
 }
 
 .select {
+  -webkit-appearance: none;
+  -moz-appearance: none;
   appearance: none;
   width: 100%;
   height: 32px;
+  line-height: 30px;
   padding: 0 28px 0 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   border-radius: var(--r-md);
   border: 1px solid var(--border-2);
   background-color: var(--input-bg);
@@ -238,9 +340,9 @@ body {
 }
 
 .chip-btn[data-active='true'] {
-  background-color: var(--nav-active-bg);
-  border-color: var(--nav-active-border);
-  color: var(--nav-active-text);
+  background-color: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
 }
 
 .footer {

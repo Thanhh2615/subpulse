@@ -9,6 +9,8 @@ import type { PageContextInfo, SubPulseSettings } from '../shared/types';
 
 export interface MediaTrackLike {
   stop(): void;
+  addEventListener?: (type: 'ended', listener: () => void) => void;
+  removeEventListener?: (type: 'ended', listener: () => void) => void;
 }
 
 export interface MediaStreamLike {
@@ -36,6 +38,7 @@ export interface WorkletNodeLike extends ConnectableNodeLike {
 }
 
 export interface AudioContextLike<TStream extends MediaStreamLike = MediaStreamLike> {
+  readonly state?: string;
   readonly destination: unknown;
   readonly audioWorklet: {
     addModule(moduleURL: string): Promise<void>;
@@ -43,6 +46,7 @@ export interface AudioContextLike<TStream extends MediaStreamLike = MediaStreamL
   createMediaStreamSource(stream: TStream): ConnectableNodeLike;
   createWorkletNode(name: string): WorkletNodeLike;
   createGain?: () => GainNodeLike;
+  resume?: () => Promise<void>;
   close(): Promise<void>;
 }
 
@@ -72,9 +76,12 @@ export interface AudioPipeline {
 }
 
 export class PipelineStartError extends Error {
-  readonly code: 'AUTH_REQUIRED' | 'CONNECTION_ERROR';
+  readonly code: 'AUTH_REQUIRED' | 'CONNECTION_ERROR' | 'CAPTURE_ERROR';
 
-  constructor(code: 'AUTH_REQUIRED' | 'CONNECTION_ERROR', message: string) {
+  constructor(
+    code: 'AUTH_REQUIRED' | 'CONNECTION_ERROR' | 'CAPTURE_ERROR',
+    message: string,
+  ) {
     super(message);
     this.code = code;
   }
@@ -96,6 +103,14 @@ export function createAudioPipeline<TStream extends MediaStreamLike = MediaStrea
   let currentSettings: SubPulseSettings | null = null;
   let currentPageContext: PageContextInfo | null = null;
   let swapGeneration = 0;
+  let trackCleanupFns: Array<() => void> = [];
+
+  function detachTrackListeners(): void {
+    for (const cleanup of trackCleanupFns) {
+      cleanup();
+    }
+    trackCleanupFns = [];
+  }
 
   function clearProcessingUnits(): void {
     queue?.clear();
@@ -117,6 +132,7 @@ export function createAudioPipeline<TStream extends MediaStreamLike = MediaStrea
     running = false;
     currentSettings = null;
     currentPageContext = null;
+    detachTrackListeners();
     clearProcessingUnits();
 
     if (workletNode) {
@@ -150,23 +166,27 @@ export function createAudioPipeline<TStream extends MediaStreamLike = MediaStrea
     expectedGen: number,
   ): Promise<AudioProviderAdapter | null> {
     const nextAdapter = deps.createAdapter(settings, pageContext);
-    let startupError: Extract<ProviderEvent, { readonly kind: 'error' }> | null = null;
+    let connectError: Extract<ProviderEvent, { readonly kind: 'error' }> | null = null;
+    let duringConnect = true;
     connectingAdapter = nextAdapter;
 
-    await nextAdapter.connect({
-      onEvent: (ev) => {
-        if (expectedGen !== swapGeneration) {
-          return;
-        }
-        if (ev.kind === 'error' && startupError === null && !running) {
-          startupError = ev;
-        }
-        deps.onEvent(ev);
-      },
-    });
-
-    if (connectingAdapter === nextAdapter) {
-      connectingAdapter = null;
+    try {
+      await nextAdapter.connect({
+        onEvent: (ev) => {
+          if (expectedGen !== swapGeneration) {
+            return;
+          }
+          if (ev.kind === 'error' && duringConnect && connectError === null) {
+            connectError = ev;
+          }
+          deps.onEvent(ev);
+        },
+      });
+    } finally {
+      duringConnect = false;
+      if (connectingAdapter === nextAdapter) {
+        connectingAdapter = null;
+      }
     }
 
     if (expectedGen !== swapGeneration) {
@@ -174,9 +194,9 @@ export function createAudioPipeline<TStream extends MediaStreamLike = MediaStrea
       return null;
     }
 
-    if (startupError !== null) {
+    if (connectError !== null) {
       nextAdapter.close();
-      const err: Extract<ProviderEvent, { readonly kind: 'error' }> = startupError;
+      const err: Extract<ProviderEvent, { readonly kind: 'error' }> = connectError;
       throw new PipelineStartError(err.code, err.message);
     }
 
@@ -224,6 +244,14 @@ export function createAudioPipeline<TStream extends MediaStreamLike = MediaStrea
     );
   }
 
+  function isVadSegmentProvider(provider: SubPulseSettings['audioProvider']): boolean {
+    return (
+      provider === 'gemini-audio-vad' ||
+      provider === 'groq-whisper' ||
+      provider === 'openai-whisper'
+    );
+  }
+
   function needsAdapterHotSwap(
     prev: SubPulseSettings | null,
     next: SubPulseSettings,
@@ -233,14 +261,20 @@ export function createAudioPipeline<TStream extends MediaStreamLike = MediaStrea
     if (!prev) {
       return true;
     }
+    const usesVadSegments = isVadSegmentProvider(next.audioProvider);
+    const usesVadPause =
+      usesVadSegments ||
+      next.audioProvider === 'gemini-live' ||
+      next.audioProvider === 'deepgram-live';
+    const usesVadMax = usesVadSegments || next.audioProvider === 'gemini-live';
     return (
       prev.audioProvider !== next.audioProvider ||
       prev.textTranslator !== next.textTranslator ||
       prev.sourceLang !== next.sourceLang ||
       prev.targetLang !== next.targetLang ||
-      prev.vadPauseMs !== next.vadPauseMs ||
-      prev.vadMaxSegmentMs !== next.vadMaxSegmentMs ||
-      prev.backpressureMax !== next.backpressureMax ||
+      (usesVadPause && prev.vadPauseMs !== next.vadPauseMs) ||
+      (usesVadMax && prev.vadMaxSegmentMs !== next.vadMaxSegmentMs) ||
+      (usesVadSegments && prev.backpressureMax !== next.backpressureMax) ||
       hasContextOrModelChanged(prev, next, prevPageCtx, nextPageCtx)
     );
   }
@@ -253,6 +287,21 @@ export function createAudioPipeline<TStream extends MediaStreamLike = MediaStrea
     ): Promise<void> {
       await cleanupResources();
       const startGen = ++swapGeneration;
+      let localStream: TStream | null = null;
+      let localCtx: AudioContextLike<TStream> | null = null;
+
+      const releaseLocalIfSuperseded = async (): Promise<void> => {
+        if (localStream && activeStream !== localStream) {
+          for (const track of localStream.getTracks()) {
+            track.stop();
+          }
+          localStream = null;
+        }
+        if (localCtx && activeContext !== localCtx) {
+          await localCtx.close().catch(() => {});
+          localCtx = null;
+        }
+      };
 
       try {
         const resolvedPageCtx = pageContext ?? null;
@@ -266,20 +315,48 @@ export function createAudioPipeline<TStream extends MediaStreamLike = MediaStrea
         }
 
         const stream = await deps.getCaptureStream(streamId);
+        localStream = stream;
         if (startGen !== swapGeneration) {
-          for (const track of stream.getTracks()) {
-            track.stop();
-          }
+          await releaseLocalIfSuperseded();
           return;
         }
-        activeStream = stream;
 
         const ctx = deps.createAudioContext();
-        activeContext = ctx;
+        localCtx = ctx;
+        if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+          await ctx.resume();
+        }
+        if (startGen !== swapGeneration) {
+          await releaseLocalIfSuperseded();
+          return;
+        }
         await ctx.audioWorklet.addModule(deps.workletModuleUrl);
         if (startGen !== swapGeneration) {
-          await cleanupResources();
+          await releaseLocalIfSuperseded();
           return;
+        }
+
+        activeStream = stream;
+        activeContext = ctx;
+        detachTrackListeners();
+        for (const track of stream.getTracks()) {
+          if (typeof track.addEventListener === 'function') {
+            const onTrackEnded = (): void => {
+              if (!running || activeStream !== stream) {
+                return;
+              }
+              void cleanupResources().catch(() => {});
+              deps.onEvent({
+                kind: 'error',
+                code: 'CAPTURE_ERROR',
+                message: 'Phiên thu âm tab đã kết thúc (tab đã đóng hoặc ngừng chia sẻ âm thanh).',
+              });
+            };
+            track.addEventListener('ended', onTrackEnded);
+            trackCleanupFns.push(() => {
+              track.removeEventListener?.('ended', onTrackEnded);
+            });
+          }
         }
 
         const src = ctx.createMediaStreamSource(stream);
@@ -319,7 +396,11 @@ export function createAudioPipeline<TStream extends MediaStreamLike = MediaStrea
         currentPageContext = pageContext ?? null;
         running = true;
       } catch (err: unknown) {
-        await cleanupResources();
+        if (startGen === swapGeneration) {
+          await cleanupResources();
+        } else {
+          await releaseLocalIfSuperseded();
+        }
         throw err;
       }
     },
@@ -332,6 +413,9 @@ export function createAudioPipeline<TStream extends MediaStreamLike = MediaStrea
         pageContext === undefined ? currentPageContext : pageContext;
       if (outputGainNode) {
         outputGainNode.gain.value = nextSettings.muteTabAudio ? 0 : 1;
+      }
+      if (activeContext?.state === 'suspended' && typeof activeContext.resume === 'function') {
+        await activeContext.resume().catch(() => {});
       }
       if (
         !running ||
@@ -348,8 +432,6 @@ export function createAudioPipeline<TStream extends MediaStreamLike = MediaStrea
       }
       const prev = currentSettings;
       const prevPageCtx = currentPageContext;
-      currentSettings = nextSettings;
-      currentPageContext = resolvedPageCtx;
       if (
         prev &&
         prev.audioProvider === nextSettings.audioProvider &&
@@ -361,13 +443,25 @@ export function createAudioPipeline<TStream extends MediaStreamLike = MediaStrea
         prev.backpressureMax === nextSettings.backpressureMax &&
         !hasContextOrModelChanged(prev, nextSettings, prevPageCtx, resolvedPageCtx)
       ) {
+        currentSettings = nextSettings;
+        currentPageContext = resolvedPageCtx;
         adapter?.updateLanguages?.(nextSettings.sourceLang, nextSettings.targetLang);
         return;
       }
 
       const hotSwapGen = ++swapGeneration;
       clearProcessingUnits();
-      await connectAdapterAndBuildUnits(nextSettings, resolvedPageCtx, hotSwapGen);
+      currentSettings = null;
+      currentPageContext = null;
+      const connected = await connectAdapterAndBuildUnits(
+        nextSettings,
+        resolvedPageCtx,
+        hotSwapGen,
+      );
+      if (connected && hotSwapGen === swapGeneration) {
+        currentSettings = nextSettings;
+        currentPageContext = resolvedPageCtx;
+      }
     },
 
     async stop(): Promise<void> {

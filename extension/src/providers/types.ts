@@ -20,7 +20,7 @@ export type ProviderEvent =
     }
   | {
       readonly kind: 'error';
-      readonly code: 'AUTH_REQUIRED' | 'CONNECTION_ERROR';
+      readonly code: 'AUTH_REQUIRED' | 'CONNECTION_ERROR' | 'CAPTURE_ERROR';
       readonly message: string;
     };
 
@@ -78,10 +78,21 @@ export function createBrowserWebSocket(
     onerror: null,
     onclose: null,
     send(data) {
-      nativeWs.send(data);
+      if (nativeWs.readyState !== 1) {
+        return;
+      }
+      try {
+        nativeWs.send(data);
+      } catch {
+        // Ignore transient send errors on closing sockets
+      }
     },
     close(code?: number, reason?: string) {
-      nativeWs.close(code, reason);
+      try {
+        nativeWs.close(code, reason);
+      } catch {
+        // Ignore close errors on already-closed sockets
+      }
     },
   };
 

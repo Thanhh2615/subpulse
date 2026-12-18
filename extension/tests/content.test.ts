@@ -510,4 +510,155 @@ describe('content script Stage 2B integration', () => {
       window.removeEventListener('error', onWindowError);
     }
   });
+
+  it('dispatches SHORTCUT_TRIGGERED for custom configured shortcuts and ignores keystrokes inside editable inputs', async () => {
+    const sent: RuntimeMessage[] = [];
+    sendMessageHandler = async (msg: unknown) => {
+      if (isRecord(msg) && typeof msg.type === 'string') {
+        sent.push(msg as RuntimeMessage);
+        if (msg.type === 'GET_SETTINGS_SNAPSHOT') {
+          return {
+            settings: createPublicSettings({
+              shortcuts: {
+                toggleTranslation: 'Alt+T',
+                toggleBilingual: 'Alt+B',
+                toggleHud: 'Ctrl+Shift+H',
+                toggleLock: 'F8',
+              },
+            }),
+            configuredAudioKey: false,
+          };
+        }
+      }
+      return null;
+    };
+
+    await installContentScript();
+    sent.length = 0;
+
+    // Pressing custom Ctrl+Shift+H on document body triggers SHORTCUT_TRIGGERED
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        code: 'KeyH',
+        key: 'H',
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(sent).toContainEqual({
+      type: 'SHORTCUT_TRIGGERED',
+      command: 'toggle-hud',
+    });
+
+    // Pressing the old default Alt+H must NOT trigger when user rebound toggleHud to Ctrl+Shift+H
+    sent.length = 0;
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        code: 'KeyH',
+        key: 'h',
+        altKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(sent.filter((m) => m.type === 'SHORTCUT_TRIGGERED')).toHaveLength(0);
+
+    // Pressing configured F8 while typing inside an <input> must be ignored
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    input.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        code: 'F8',
+        key: 'F8',
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(sent.filter((m) => m.type === 'SHORTCUT_TRIGGERED')).toHaveLength(0);
+  });
+
+  it('re-emits FRAME_REPORT on REQUEST_FRAME_REPORT and un-fades HUD capsule on HUD_REVEAL', async () => {
+    vi.useFakeTimers();
+    const sent: RuntimeMessage[] = [];
+    sendMessageHandler = async (msg: unknown) => {
+      if (isRecord(msg) && typeof msg.type === 'string') {
+        sent.push(msg as RuntimeMessage);
+        if (msg.type === 'GET_SETTINGS_SNAPSHOT') {
+          return {
+            settings: createPublicSettings({ hudVisible: true, hudAutoFadeMs: 1000 }),
+            configuredAudioKey: false,
+          };
+        }
+      }
+      return null;
+    };
+
+    await installContentScript();
+    sendRuntimeMessageToContent({ type: 'HUD_SET_ACTIVE', active: true });
+    await vi.advanceTimersByTimeAsync(1500);
+
+    const shadow = document.getElementById('subpulse-hud-root')?.shadowRoot;
+    expect(shadow?.querySelector('.sp-capsule')?.getAttribute('data-faded')).toBe('true');
+
+    sent.length = 0;
+    sendRuntimeMessageToContent({ type: 'REQUEST_FRAME_REPORT' });
+    expect(sent.some((m) => m.type === 'FRAME_REPORT')).toBe(true);
+
+    sendRuntimeMessageToContent({
+      type: 'HUD_REVEAL',
+      toastText: 'HUD đã bật · Sẵn sàng dịch',
+    });
+    expect(shadow?.querySelector('.sp-capsule')?.getAttribute('data-faded')).toBe('false');
+    expect(shadow?.querySelector('.sp-toast')?.getAttribute('data-visible')).toBe('true');
+  });
+
+  it('clears in-memory scheduler translations when TRANSLATION_CACHE_CLEARED arrives', async () => {
+    let translateCount = 0;
+    sendMessageHandler = async (msg: unknown) => {
+      if (!isRecord(msg) || typeof msg.type !== 'string') {
+        return null;
+      }
+      if (msg.type === 'GET_SETTINGS_SNAPSHOT') {
+        return {
+          settings: createPublicSettings({ enabled: true, mode: 'subtitles' }),
+          configuredAudioKey: false,
+        };
+      }
+      if (msg.type === 'TRANSLATE_BATCH') {
+        translateCount += 1;
+        return {
+          ok: true,
+          translations: [`VI-${translateCount}`],
+        };
+      }
+      return null;
+    };
+
+    const video = document.createElement('video');
+    Object.defineProperty(video, 'currentTime', {
+      value: 1,
+      writable: true,
+      configurable: true,
+    });
+    Object.defineProperty(video, 'paused', { value: false, configurable: true });
+    document.body.appendChild(video);
+
+    await installContentScript();
+    sendRuntimeMessageToContent({ type: 'HUD_SET_ACTIVE', active: true });
+    postVttPayload('https://cdn.example/subs/cache.vtt', '00:00.000', '00:10.000', 'Cache me');
+
+    await vi.waitFor(() => {
+      expect(getHudElements().stableSpan?.textContent).toBe('VI-1');
+    });
+    expect(translateCount).toBe(1);
+
+    // Clear translation cache broadcast must purge in-memory scheduler map and re-translate
+    sendRuntimeMessageToContent({ type: 'TRANSLATION_CACHE_CLEARED' });
+    await vi.waitFor(() => {
+      expect(translateCount).toBe(2);
+      expect(getHudElements().stableSpan?.textContent).toBe('VI-2');
+    });
+  });
 });

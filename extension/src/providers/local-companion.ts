@@ -10,6 +10,7 @@ import {
   createBrowserWebSocket,
   type AudioAdapterCallbacks,
   type AudioProviderAdapter,
+  type FetchLike,
   type ProviderEvent,
   type WebSocketFactory,
   type WebSocketLike,
@@ -25,6 +26,7 @@ export interface LocalCompanionConfig {
   readonly translator: TextTranslator;
   readonly translationContext?: TranslationContextConfig;
   readonly wsFactory?: WebSocketFactory;
+  readonly fetchImpl?: FetchLike;
   readonly nowMs?: () => number;
   readonly maxReconnectAttempts?: number;
   readonly reconnectBaseMs?: number;
@@ -46,7 +48,10 @@ function buildBinaryPcmPacket(chunks: readonly Int16Array[], capturedAtMs: numbe
   }
   const buffer = new ArrayBuffer(8 + totalSamples * 2);
   const view = new DataView(buffer);
-  view.setBigUint64(0, BigInt(Math.max(0, Math.round(capturedAtMs))), true);
+  const safeTimestamp = Number.isFinite(capturedAtMs)
+    ? Math.max(0, Math.round(capturedAtMs))
+    : 0;
+  view.setBigUint64(0, BigInt(safeTimestamp), true);
 
   let sampleOffset = 0;
   for (const chunk of chunks) {
@@ -242,6 +247,9 @@ export function createLocalCompanionAdapter(
       return;
     }
     if (originalText && isLikelyHallucination(originalText)) {
+      if (parsed.kind === 'final') {
+        resetStabilizerState();
+      }
       return;
     }
 
@@ -384,10 +392,23 @@ export function createLocalCompanionAdapter(
         }
       };
 
-      cancelPendingOpen = settle;
+      let openedThisAttempt = false;
+      let handshakeErrorTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearHandshakeErrorTimer = (): void => {
+        if (handshakeErrorTimer !== null) {
+          clearTimeout(handshakeErrorTimer);
+          handshakeErrorTimer = null;
+        }
+      };
+      const settleClean = (): void => {
+        clearHandshakeErrorTimer();
+        settle();
+      };
+      cancelPendingOpen = settleClean;
 
       socket.onopen = () => {
-        settle();
+        openedThisAttempt = true;
+        settleClean();
         if (closed || ws !== socket) {
           return;
         }
@@ -418,11 +439,7 @@ export function createLocalCompanionAdapter(
         }
       };
 
-      socket.onerror = () => {
-        settle();
-        if (closed || ws !== socket) {
-          return;
-        }
+      const emitConnectionError = (): void => {
         emit({
           kind: 'error',
           code: 'CONNECTION_ERROR',
@@ -430,14 +447,38 @@ export function createLocalCompanionAdapter(
         });
       };
 
-      socket.onclose = (ev) => {
-        settle();
+      socket.onerror = () => {
         if (closed || ws !== socket) {
+          settleClean();
+          return;
+        }
+        // During initial handshake, Chromium fires onerror immediately before onclose(1006)
+        // on HTTP 401 rejection. Defer briefly so onclose + /health can classify AUTH_REQUIRED.
+        if (!openedThisAttempt && (config.fetchImpl || !config.wsFactory)) {
+          clearHandshakeErrorTimer();
+          handshakeErrorTimer = setTimeout(() => {
+            handshakeErrorTimer = null;
+            if (!closed && ws === socket && !openedThisAttempt) {
+              emitConnectionError();
+            }
+            settleClean();
+          }, 60);
+          return;
+        }
+        settleClean();
+        emitConnectionError();
+      };
+
+      socket.onclose = (ev) => {
+        clearHandshakeErrorTimer();
+        if (closed || ws !== socket) {
+          settleClean();
           return;
         }
         ws = null;
         const code = ev.code ?? 0;
         if (code === 1008 || code === 4001 || code === 4003) {
+          settleClean();
           clearReconnectTimer();
           emit({
             kind: 'error',
@@ -446,6 +487,39 @@ export function createLocalCompanionAdapter(
           });
           return;
         }
+        if (code === 1006 && !openedThisAttempt && (config.fetchImpl || !config.wsFactory)) {
+          const fetchFn: FetchLike =
+            config.fetchImpl ?? ((input, init) => fetch(input, init));
+          void fetchFn(`http://${config.host.trim()}:${config.port}/health`)
+            .then((res) => {
+              if (closed) {
+                return;
+              }
+              if (res.ok) {
+                clearReconnectTimer();
+                emit({
+                  kind: 'error',
+                  code: 'AUTH_REQUIRED',
+                  message:
+                    '[SubPulse:LocalCompanion] Companion token rejected (HTTP 401)',
+                });
+                return;
+              }
+              emitConnectionError();
+              scheduleReconnect();
+            })
+            .catch(() => {
+              if (!closed) {
+                emitConnectionError();
+                scheduleReconnect();
+              }
+            })
+            .finally(() => {
+              settleClean();
+            });
+          return;
+        }
+        settleClean();
         if (code !== 1000) {
           scheduleReconnect();
         }
@@ -489,17 +563,31 @@ export function createLocalCompanionAdapter(
       if (closed) {
         return;
       }
+      const safeCapturedAtMs = Number.isFinite(capturedAtMs) ? capturedAtMs : nowFn();
       if (pcmSamples === 0) {
-        batchCapturedAtMs = capturedAtMs;
+        batchCapturedAtMs = safeCapturedAtMs;
       }
       pcmBatch.push(pcm16k);
       pcmSamples += pcm16k.length;
+      if (!ws || ws.readyState !== 1) {
+        const maxBufferedSamples = 16000;
+        while (pcmSamples > maxBufferedSamples && pcmBatch.length > 1) {
+          const dropped = pcmBatch.shift();
+          if (dropped) {
+            pcmSamples -= dropped.length;
+          }
+        }
+        return;
+      }
       if (pcmSamples >= 640) {
         flushBatch();
       }
     },
 
     updateLanguages(nextSource: string, nextTarget: string): void {
+      if (nextTarget !== targetLang) {
+        recentContextPairs = [];
+      }
       sourceLang = nextSource;
       targetLang = nextTarget;
       if (!closed && ws && ws.readyState === 1) {

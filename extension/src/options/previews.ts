@@ -130,23 +130,73 @@ export function updatePromptPreview(): void {
   }
 }
 
-/** Update the 16:9 Cinema HUD visual preview stage in Options. */
-export function updateHudPreview(): void {
+let previewFadeTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function cancelHudPreviewFadeDemo(): void {
+  if (previewFadeTimer !== null) {
+    clearTimeout(previewFadeTimer);
+    previewFadeTimer = null;
+  }
+  const capsule = elById('preview-capsule', HTMLDivElement);
+  capsule?.setAttribute('data-faded', 'false');
+}
+
+export function triggerHudPreviewFadeDemo(): void {
+  cancelHudPreviewFadeDemo();
+  const capsule = elById('preview-capsule', HTMLDivElement);
+  if (!capsule) {
+    return;
+  }
+  const fadeMs = coerceNumber(
+    elById('hud-fade-ms', HTMLInputElement)?.value,
+    2500,
+    800,
+    8000,
+    true,
+  );
+  capsule.setAttribute('data-faded', 'false');
+  previewFadeTimer = setTimeout(() => {
+    previewFadeTimer = null;
+    capsule.setAttribute('data-faded', 'true');
+  }, fadeMs);
+}
+
+/** Update the 16:9 Cinema HUD visual preview stage in Options across all 8 parameters. */
+export function updateHudPreview(options?: { readonly restartFadeDemo?: boolean }): void {
   const stage = elById('hud-preview-stage', HTMLDivElement);
   const band = elById('preview-sub-band', HTMLDivElement);
   const orig = elById('preview-orig', HTMLDivElement);
   const backdropLabel = elById('preview-backdrop-label', HTMLSpanElement);
+  const biChip = elById('preview-bi-chip', HTMLSpanElement);
+  const nativeCc = elById('preview-native-cc', HTMLDivElement);
+  const nativeCcStatus = elById('preview-native-cc-status', HTMLSpanElement);
+  const posReadout = elById('preview-pos-readout', HTMLSpanElement);
+  const fadeBadge = elById('preview-fade-badge', HTMLSpanElement);
+  const opacityNote = elById('hud-opacity-note', HTMLSpanElement);
+  const opacityRow = document.getElementById('hud-opacity-row');
 
   const fontPx = coerceNumber(elById('hud-font-px', HTMLInputElement)?.value, 22, 14, 42, true);
   const opacity = coerceNumber(elById('hud-opacity', HTMLInputElement)?.value, 0.78, 0.2, 1.0);
-  const posY = coerceNumber(elById('hud-pos-y', HTMLInputElement)?.value, 80, 4, 92, true);
+  const posX = coerceNumber(elById('hud-pos-x', HTMLInputElement)?.value, 50, 0, 100, false);
+  const posY = coerceNumber(elById('hud-pos-y', HTMLInputElement)?.value, 84, 0, 100, false);
+  const fadeMs = coerceNumber(elById('hud-fade-ms', HTMLInputElement)?.value, 2500, 800, 8000, true);
   const backdrop = elById('hud-backdrop', HTMLSelectElement)?.value || 'glass';
   const bilingual = elById('hud-bilingual', HTMLInputElement)?.checked ?? true;
+  const hideNative = elById('hud-hide-native-cc', HTMLInputElement)?.checked ?? true;
+
+  // Keep range sliders synchronized with numeric inputs
+  setInputValue('hud-font-range', fontPx);
+  setInputValue('hud-opacity-range', opacity);
+  setInputValue('hud-pos-x-range', posX);
+  setInputValue('hud-pos-y-range', posY);
+  setInputValue('hud-fade-range', fadeMs);
 
   if (stage) {
-    const previewFont = Math.max(12, Math.round(fontPx * 0.64));
+    const previewFont = Math.max(10, Math.round(fontPx * 0.72));
     stage.style.setProperty('--pv-font', `${previewFont}px`);
     stage.style.setProperty('--pv-opacity', String(opacity));
+    stage.style.setProperty('--pv-pos-x', `${posX}%`);
+    stage.style.setProperty('--pv-anchor-x', `${posX}%`);
     stage.style.setProperty('--pv-pos-y', `${posY}%`);
     stage.style.setProperty('--pv-anchor-y', `${posY}%`);
   }
@@ -156,8 +206,98 @@ export function updateHudPreview(): void {
   if (orig) {
     orig.style.display = bilingual ? 'block' : 'none';
   }
+  if (biChip) {
+    biChip.setAttribute('data-active', String(bilingual));
+  }
   if (backdropLabel) {
     backdropLabel.textContent =
       backdrop === 'glass' ? 'Kính' : backdrop === 'cinema' ? 'Rạp' : 'Đậm';
   }
+  const isCinema = backdrop === 'cinema';
+  if (opacityNote) {
+    opacityNote.hidden = !isCinema;
+  }
+  opacityRow?.setAttribute('data-dim', String(isCinema));
+
+  if (nativeCc) {
+    nativeCc.setAttribute('data-hidden', String(hideNative));
+  }
+  if (nativeCcStatus) {
+    nativeCcStatus.textContent = hideNative ? 'CC gốc: Đã ẩn' : 'CC gốc: Đang hiện';
+    nativeCcStatus.setAttribute('data-tone', hideNative ? 'accent' : 'warn');
+  }
+  if (posReadout) {
+    posReadout.textContent = `X: ${Math.round(posX)}% · Y: ${Math.round(posY)}%`;
+  }
+  if (fadeBadge) {
+    fadeBadge.textContent = `Tự ẩn: ${(fadeMs / 1000).toFixed(1)}s`;
+  }
+
+  if (options?.restartFadeDemo) {
+    triggerHudPreviewFadeDemo();
+  }
+}
+
+export function bindHudPreviewDrag(
+  onPositionChange: (xPercent: number, yPercent: number) => void,
+): () => void {
+  const film = elById('hud-preview-film', HTMLDivElement);
+  const anchor = elById('preview-sub-anchor', HTMLDivElement);
+  if (!film || !anchor) {
+    return () => {};
+  }
+
+  let dragging = false;
+
+  const updateFromClient = (clientX: number, clientY: number): void => {
+    const rect = film.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      return;
+    }
+    const pctX = Math.min(100, Math.max(0, Math.round(((clientX - rect.left) / rect.width) * 100)));
+    const pctY = Math.min(100, Math.max(0, Math.round(((clientY - rect.top) / rect.height) * 100)));
+    onPositionChange(pctX, pctY);
+  };
+
+  const onPointerDown = (ev: PointerEvent): void => {
+    if (ev.button !== 0) {
+      return;
+    }
+    dragging = true;
+    anchor.setAttribute('data-dragging', 'true');
+    updateFromClient(ev.clientX, ev.clientY);
+  };
+
+  const onPointerMove = (ev: PointerEvent): void => {
+    if (!dragging) {
+      return;
+    }
+    updateFromClient(ev.clientX, ev.clientY);
+  };
+
+  const onPointerUp = (): void => {
+    if (!dragging) {
+      return;
+    }
+    dragging = false;
+    anchor.removeAttribute('data-dragging');
+  };
+
+  const onDblClick = (): void => {
+    onPositionChange(50, 84);
+  };
+
+  anchor.addEventListener('pointerdown', onPointerDown);
+  anchor.addEventListener('dblclick', onDblClick);
+  window.addEventListener('pointermove', onPointerMove);
+  window.addEventListener('pointerup', onPointerUp);
+  window.addEventListener('pointercancel', onPointerUp);
+
+  return () => {
+    anchor.removeEventListener('pointerdown', onPointerDown);
+    anchor.removeEventListener('dblclick', onDblClick);
+    window.removeEventListener('pointermove', onPointerMove);
+    window.removeEventListener('pointerup', onPointerUp);
+    window.removeEventListener('pointercancel', onPointerUp);
+  };
 }

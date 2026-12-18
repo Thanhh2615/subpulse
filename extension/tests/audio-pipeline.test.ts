@@ -546,4 +546,254 @@ describe('createAudioPipeline', () => {
 
     await pipeline.stop();
   });
+
+  it('surfaces hot-swap connect errors cleanly, allows retrying or switching to another engine on the same stream, and cleans up on track ended', async () => {
+    const endedListeners: Array<() => void> = [];
+    const trackStop = vi.fn();
+    const resumeSpy = vi.fn(async () => {});
+    const push3 = vi.fn();
+    const holder: {
+      portMessageHandler?: ((data: WorkletPcmMessage) => void) | null;
+    } = {};
+
+    const fakeCtx = {
+      state: 'suspended',
+      resume: resumeSpy,
+      destination: { id: 'dest' },
+      audioWorklet: { addModule: vi.fn(async () => {}) },
+      createMediaStreamSource: vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() })),
+      createWorkletNode: vi.fn(() => ({
+        setMessageHandler(fn: ((data: WorkletPcmMessage) => void) | null) {
+          holder.portMessageHandler = fn;
+        },
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+      })),
+      close: vi.fn(async () => {}),
+    };
+
+    const emitted: ProviderEvent[] = [];
+    const adapterClosed: string[] = [];
+
+    const pipeline = createAudioPipeline({
+      getCaptureStream: vi.fn(async () => ({
+        getTracks: () => [
+          {
+            stop: trackStop,
+            addEventListener: (_type: 'ended', cb: () => void) => {
+              endedListeners.push(cb);
+            },
+            removeEventListener: (_type: 'ended', cb: () => void) => {
+              const idx = endedListeners.indexOf(cb);
+              if (idx >= 0) endedListeners.splice(idx, 1);
+            },
+          },
+        ],
+      })),
+      createAudioContext: () => fakeCtx,
+      workletModuleUrl: 'chrome-extension://test/pcm-vad-worklet.js',
+      createAdapter: (settings): AudioProviderAdapter => {
+        if (settings.audioProvider === 'deepgram-live') {
+          return {
+            id: 'deepgram-live',
+            deliveryMode: 'pcm-stream',
+            connect: vi.fn(async (cb) => {
+              cb.onEvent({
+                kind: 'error',
+                code: 'AUTH_REQUIRED',
+                message: 'Missing Deepgram API key',
+              });
+            }),
+            close: () => adapterClosed.push('deepgram-live'),
+          };
+        }
+        if (settings.audioProvider === 'groq-whisper') {
+          return {
+            id: 'groq-whisper',
+            deliveryMode: 'pcm-stream',
+            connect: vi.fn(async () => {}),
+            pushPcmFrame: push3,
+            close: () => adapterClosed.push('groq-whisper'),
+          };
+        }
+        return {
+          id: 'gemini-live',
+          deliveryMode: 'pcm-stream',
+          connect: vi.fn(async () => {}),
+          pushPcmFrame: vi.fn(),
+          close: () => adapterClosed.push('gemini-live'),
+        };
+      },
+      onEvent: (ev) => emitted.push(ev),
+    });
+
+    await pipeline.start(
+      'stream-hot',
+      sanitizeSettings({
+        audioProvider: 'gemini-live',
+        keys: { geminiApiKey: 'gm-key' },
+      }),
+    );
+    expect(resumeSpy).toHaveBeenCalledTimes(1);
+
+    // Hot-swap to engine that fails during connect() -> MUST reject cleanly and close failed adapter
+    await expect(
+      pipeline.updateSettings(
+        sanitizeSettings({
+          audioProvider: 'deepgram-live',
+          keys: { geminiApiKey: 'gm-key', deepgramApiKey: '' },
+        }),
+      ),
+    ).rejects.toThrow('Missing Deepgram API key');
+    expect(adapterClosed).toContain('gemini-live');
+    expect(adapterClosed).toContain('deepgram-live');
+
+    // Immediately switching to a working engine (or retrying gemini-live) works on the SAME live stream
+    await pipeline.updateSettings(
+      sanitizeSettings({
+        audioProvider: 'groq-whisper',
+        keys: { groqApiKey: 'gsk-key' },
+      }),
+    );
+    expect(pipeline.isRunning()).toBe(true);
+    holder.portMessageHandler?.({ pcm: new Int16Array(320), capturedAtMs: 500 });
+    expect(push3).toHaveBeenCalledTimes(1);
+
+    // Browser ends MediaStreamTrack (e.g. tab navigated to chrome:// or user clicked Stop sharing)
+    expect(endedListeners).toHaveLength(1);
+    endedListeners[0]?.();
+    await vi.waitFor(() => {
+      expect(pipeline.isRunning()).toBe(false);
+    });
+    expect(emitted.some((ev) => ev.kind === 'error' && ev.code === 'CAPTURE_ERROR')).toBe(true);
+  });
+
+  it('releases only stale local resources when a slow start() is superseded by a newer start()', async () => {
+    let resolveFirstStream!: (stream: { getTracks: () => Array<{ stop: () => void }> }) => void;
+    const firstStreamDeferred = new Promise<{ getTracks: () => Array<{ stop: () => void }> }>(
+      (res) => {
+        resolveFirstStream = res;
+      },
+    );
+    let markFirstStreamRequested!: () => void;
+    const firstStreamRequested = new Promise<void>((res) => {
+      markFirstStreamRequested = res;
+    });
+
+    const track1Stop = vi.fn();
+    const track2Stop = vi.fn();
+    const ctx2Close = vi.fn(async () => {});
+    const push2 = vi.fn();
+    const holder: {
+      portMessageHandler?: ((data: WorkletPcmMessage) => void) | null;
+    } = {};
+
+    const pipeline = createAudioPipeline({
+      getCaptureStream: vi.fn(async (streamId: string) => {
+        if (streamId === 'stream-slow-1') {
+          markFirstStreamRequested();
+          return firstStreamDeferred;
+        }
+        return { getTracks: () => [{ stop: track2Stop }] };
+      }),
+      createAudioContext: () => ({
+        destination: { id: 'dest' },
+        audioWorklet: { addModule: vi.fn(async () => {}) },
+        createMediaStreamSource: vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() })),
+        createWorkletNode: vi.fn(() => ({
+          setMessageHandler(fn: ((data: WorkletPcmMessage) => void) | null) {
+            holder.portMessageHandler = fn;
+          },
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+        })),
+        close: ctx2Close,
+      }),
+      workletModuleUrl: 'chrome-extension://test/pcm-vad-worklet.js',
+      createAdapter: () => ({
+        id: 'gemini-live',
+        deliveryMode: 'pcm-stream',
+        connect: vi.fn(async () => {}),
+        pushPcmFrame: push2,
+        close: vi.fn(),
+      }),
+      onEvent: vi.fn(),
+    });
+
+    const settings = sanitizeSettings({
+      audioProvider: 'gemini-live',
+      keys: { geminiApiKey: 'gm-key' },
+    });
+
+    // Launch slow start #1 and wait until it is suspended inside getCaptureStream()
+    const p1 = pipeline.start('stream-slow-1', settings);
+    await firstStreamRequested;
+
+    // Supersede with start #2 while start #1 is still waiting for its MediaStream
+    const p2 = pipeline.start('stream-fast-2', settings);
+    await p2;
+
+    expect(pipeline.isRunning()).toBe(true);
+    expect(track2Stop).not.toHaveBeenCalled();
+
+    // Now slow start #1 resolves its MediaStream -> must stop ONLY track1 without tearing down start #2
+    resolveFirstStream({ getTracks: () => [{ stop: track1Stop }] });
+    await p1;
+
+    expect(track1Stop).toHaveBeenCalledTimes(1);
+    expect(track2Stop).not.toHaveBeenCalled();
+    expect(ctx2Close).not.toHaveBeenCalled();
+    expect(pipeline.isRunning()).toBe(true);
+
+    holder.portMessageHandler?.({ pcm: new Int16Array(320), capturedAtMs: 777 });
+    expect(push2).toHaveBeenCalledTimes(1);
+
+    await pipeline.stop();
+  });
+
+  it('does not tear down or reconnect a pcm-stream adapter when only backpressureMax changes', async () => {
+    const connectSpy = vi.fn(async () => {});
+    const closeSpy = vi.fn();
+    const createAdapterSpy = vi.fn(() => ({
+      id: 'gemini-live' as const,
+      deliveryMode: 'pcm-stream' as const,
+      connect: connectSpy,
+      pushPcmFrame: vi.fn(),
+      close: closeSpy,
+    }));
+
+    const pipeline = createAudioPipeline({
+      getCaptureStream: vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] })),
+      createAudioContext: () => ({
+        destination: { id: 'dest' },
+        audioWorklet: { addModule: vi.fn(async () => {}) },
+        createMediaStreamSource: vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() })),
+        createWorkletNode: vi.fn(() => ({
+          setMessageHandler: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+        })),
+        close: vi.fn(async () => {}),
+      }),
+      workletModuleUrl: 'chrome-extension://test/pcm-vad-worklet.js',
+      createAdapter: createAdapterSpy,
+      onEvent: vi.fn(),
+    });
+
+    const base = sanitizeSettings({
+      audioProvider: 'gemini-live',
+      backpressureMax: 2,
+      keys: { geminiApiKey: 'gm-key' },
+    });
+    await pipeline.start('stream-bp', base);
+    expect(createAdapterSpy).toHaveBeenCalledTimes(1);
+    expect(connectSpy).toHaveBeenCalledTimes(1);
+
+    await pipeline.updateSettings({ ...base, backpressureMax: 4 });
+    expect(createAdapterSpy).toHaveBeenCalledTimes(1);
+    expect(connectSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    await pipeline.stop();
+  });
 });

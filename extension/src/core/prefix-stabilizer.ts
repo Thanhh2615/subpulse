@@ -10,6 +10,8 @@ export interface PrefixStabilizer {
   reset(): void;
 }
 
+const NO_SPACE_SCRIPT_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u0e00-\u0e7f]/;
+
 function tokenizeUtterance(text: string): {
   readonly tokens: string[];
   readonly joiner: string;
@@ -18,7 +20,7 @@ function tokenizeUtterance(text: string): {
   if (!normalized) {
     return { tokens: [], joiner: '' };
   }
-  if (/\s/.test(normalized)) {
+  if (/\s/.test(normalized) || !NO_SPACE_SCRIPT_RE.test(normalized)) {
     return { tokens: normalized.split(' '), joiner: ' ' };
   }
   // CJK / script without ASCII spaces: split by Unicode code point
@@ -49,6 +51,17 @@ export function createPrefixStabilizer(): PrefixStabilizer {
           unstableText: '',
           newlyStabilizedText: '',
         };
+      }
+      if (confirmedTokens.length > 0 && joiner !== currentJoiner) {
+        const prevConfirmedStr = joinTokens(confirmedTokens, currentJoiner);
+        confirmedTokens =
+          joiner === ' '
+            ? prevConfirmedStr.split(' ').filter(Boolean)
+            : Array.from(prevConfirmedStr);
+        prevTokens =
+          joiner === ' '
+            ? joinTokens(prevTokens, currentJoiner).split(' ').filter(Boolean)
+            : Array.from(joinTokens(prevTokens, currentJoiner));
       }
       currentJoiner = joiner;
 

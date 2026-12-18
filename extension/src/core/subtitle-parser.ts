@@ -17,11 +17,15 @@ function decodeEntities(text: string): string {
     (match, entity: string) => {
       if (entity.startsWith('#x') || entity.startsWith('#X')) {
         const code = Number.parseInt(entity.slice(2), 16);
-        return Number.isFinite(code) ? String.fromCodePoint(code) : match;
+        return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : match;
       }
       if (entity.startsWith('#')) {
         const code = Number.parseInt(entity.slice(1), 10);
-        return Number.isFinite(code) ? String.fromCodePoint(code) : match;
+        return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : match;
       }
       return NAMED_ENTITIES[entity.toLowerCase()] ?? match;
     },
@@ -224,7 +228,9 @@ function parseJson3(raw: string): SubtitleCue[] {
 }
 
 function extractAttr(attrs: string, name: string): string | null {
-  const match = attrs.match(new RegExp(`${name}\\s*=\\s*["']([^"']+)["']`, 'i'));
+  const match = attrs.match(
+    new RegExp(`(?:^|\\s)${name}\\s*=\\s*["']([^"']+)["']`, 'i'),
+  );
   return match?.[1] ?? null;
 }
 

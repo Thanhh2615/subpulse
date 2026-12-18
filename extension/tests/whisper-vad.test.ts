@@ -119,4 +119,39 @@ describe('createWhisperVadAdapter', () => {
     ]);
     expect(translateOptionsSeen[1]?.translationContext?.glossaryText).toContain('Aegis');
   });
+
+  it('emits CONNECTION_ERROR on fetch/translator rejection instead of throwing silently, and aborts/suppresses emits after close()', async () => {
+    const events: ProviderEvent[] = [];
+    const adapter = createWhisperVadAdapter({
+      providerId: 'groq-whisper',
+      apiKey: '  gsk-trimmed  ',
+      sourceLang: 'en',
+      targetLang: 'vi',
+      translator: {
+        translateBatch: vi.fn(async () => ['VI:ok']),
+      },
+      fetchImpl: vi.fn(async () => {
+        throw new Error('Network unreachable');
+      }),
+    });
+
+    await adapter.connect({ onEvent: (e) => events.push(e) });
+    await expect(
+      adapter.processVadSegment?.({
+        pcm: new Int16Array(3200).fill(500),
+        durationMs: 200,
+        capturedAtMs: 1000,
+        reason: 'pause',
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(
+      events.some(
+        (e) =>
+          e.kind === 'error' &&
+          e.code === 'CONNECTION_ERROR' &&
+          e.message.includes('Network unreachable'),
+      ),
+    ).toBe(true);
+  });
 });

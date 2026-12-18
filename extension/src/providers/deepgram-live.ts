@@ -18,6 +18,7 @@ export interface DeepgramLiveConfig {
   readonly apiKey: string;
   readonly sourceLang: string;
   readonly targetLang: string;
+  readonly endpointingMs?: number;
   readonly translator: TextTranslator;
   readonly translationContext?: TranslationContextConfig;
   readonly wsFactory?: WebSocketFactory;
@@ -96,13 +97,17 @@ export function createDeepgramLiveAdapter(
   }
 
   function buildUrl(): string {
+    const endpointing = Math.min(
+      1200,
+      Math.max(180, Math.round(config.endpointingMs ?? 280)),
+    );
     const params = new URLSearchParams({
       model: 'nova-2',
       encoding: 'linear16',
       sample_rate: '16000',
       channels: '1',
       interim_results: 'true',
-      endpointing: '280',
+      endpointing: String(endpointing),
       smart_format: 'true',
       punctuate: 'true',
     });
@@ -191,8 +196,9 @@ export function createDeepgramLiveAdapter(
   }
 
   async function translateAndEmitFinal(
-    currentUtterance: number,
+    _currentUtterance: number,
     finalText: string,
+    fallbackStableTranslated: string,
   ): Promise<void> {
     try {
       const [translated] = await config.translator.translateBatch([finalText], {
@@ -205,7 +211,7 @@ export function createDeepgramLiveAdapter(
       if (closedByCaller) {
         return;
       }
-      const resolvedTranslation = translated || lastStableTranslated || finalText;
+      const resolvedTranslation = translated || fallbackStableTranslated || finalText;
       recentContextPairs = pushBilingualContext(
         recentContextPairs,
         { original: finalText, translated: resolvedTranslation },
@@ -222,10 +228,6 @@ export function createDeepgramLiveAdapter(
         latencyMs,
         telemetryMode: 'LIVE',
       });
-      if (currentUtterance === utteranceId) {
-        lastStableOriginal = '';
-        lastStableTranslated = '';
-      }
     } catch (err: unknown) {
       emit({
         kind: 'error',
@@ -284,8 +286,10 @@ export function createDeepgramLiveAdapter(
             const committedUtterance = utteranceId;
             utteranceId += 1;
             lastStableOriginal = '';
+            const fallbackStable = lastStableTranslated;
+            lastStableTranslated = '';
             pendingInterim = null;
-            void translateAndEmitFinal(committedUtterance, transcript);
+            void translateAndEmitFinal(committedUtterance, transcript, fallbackStable);
             return;
           }
 
@@ -316,17 +320,29 @@ export function createDeepgramLiveAdapter(
         };
 
         socket.onclose = (ev) => {
+          if (ws === socket) {
+            ws = null;
+          }
           if (!settled) {
             settled = true;
             resolve();
           }
-          if (!closedByCaller && (ev.code === 1008 || ev.code === 4001)) {
+          if (closedByCaller) {
+            return;
+          }
+          if (ev.code === 1008 || ev.code === 4001) {
             emit({
               kind: 'error',
               code: 'AUTH_REQUIRED',
               message: '[SubPulse:Deepgram] Authentication rejected',
             });
+            return;
           }
+          emit({
+            kind: 'error',
+            code: 'CONNECTION_ERROR',
+            message: `[SubPulse:Deepgram] Connection closed (${ev.code ?? 0})${ev.reason ? `: ${ev.reason}` : ''}`,
+          });
         };
       });
     },
@@ -340,12 +356,25 @@ export function createDeepgramLiveAdapter(
       }
       pcmBatch.push(pcm16k);
       pcmBatchSamples += pcm16k.length;
+      if (!ws || ws.readyState !== 1) {
+        const maxBufferedSamples = 16000; // cap at 1s while disconnected
+        while (pcmBatchSamples > maxBufferedSamples && pcmBatch.length > 1) {
+          const dropped = pcmBatch.shift();
+          if (dropped) {
+            pcmBatchSamples -= dropped.length;
+          }
+        }
+        return;
+      }
       if (pcmBatchSamples >= 640) {
         flushPcmBatch();
       }
     },
 
     updateLanguages(nextSource: string, nextTarget: string): void {
+      if (nextTarget !== targetLang) {
+        recentContextPairs = [];
+      }
       sourceLang = nextSource;
       targetLang = nextTarget;
     },

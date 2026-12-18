@@ -1001,4 +1001,42 @@ describe('TextTranslator adapters', () => {
     // Depth 0 -> split at depth 1 (left 8) -> depth 2 (4) -> depth 3 (2) -> stops & throws on first leaf (4 calls)
     expect(callsAtDepthCap).toBe(4);
   });
+
+  it('allows keyless localhost OpenAI-Compatible endpoints without falling back to google-free or leaking groqApiKey', async () => {
+    const capturedHeaders: Array<HeadersInit | undefined> = [];
+    const capturedUrls: string[] = [];
+
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      capturedUrls.push(url);
+      capturedHeaders.push(init?.headers);
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: '{"translations":{"0":"Xin chào Ollama"}}' } }],
+        }),
+        { status: 200 },
+      );
+    });
+
+    const settings = sanitizeSettings({
+      textTranslator: 'openai-compatible',
+      keys: {
+        groqApiKey: 'gsk-secret-must-not-leak',
+        openaiCompatibleBaseUrl: 'http://127.0.0.1:11434/v1',
+        openaiCompatibleApiKey: '',
+        openaiCompatibleModel: 'qwen2.5:7b',
+      },
+    });
+
+    const translator = createTextTranslator(settings, { fetchImpl: fetchMock });
+    const out = await translator.translateBatch(['Hello Ollama'], {
+      sourceLang: 'en',
+      targetLang: 'vi',
+      contextLines: [],
+    });
+
+    expect(out).toEqual(['Xin chào Ollama']);
+    expect(capturedUrls[0]).toBe('http://127.0.0.1:11434/v1/chat/completions');
+    expect(JSON.stringify(capturedHeaders[0] ?? {})).not.toContain('gsk-secret-must-not-leak');
+  });
 });

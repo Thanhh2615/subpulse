@@ -73,18 +73,18 @@ function insideRoundedRect(x, y, rx, ry, rw, rh, radius) {
 }
 
 function samplePixel(nx, ny) {
-  // Warm Film Carbon squircle (#131210 with #2b2723 border)
+  // Sapphire OLED squircle (#0c0d12 with #1b4d45 border)
   const pad = 0.04;
   const outer = insideRoundedRect(nx, ny, pad, pad, 1 - 2 * pad, 1 - 2 * pad, 0.22);
   if (!outer) {
     return [0, 0, 0, 0];
   }
   const inner = insideRoundedRect(nx, ny, pad + 0.03, pad + 0.03, 1 - 2 * (pad + 0.03), 1 - 2 * (pad + 0.03), 0.19);
-  let r = inner ? 19 : 43;
-  let g = inner ? 18 : 39;
-  let b = inner ? 16 : 35;
+  let r = inner ? 12 : 27;
+  let g = inner ? 13 : 77;
+  let b = inner ? 18 : 69;
 
-  // Warm Cinema Amber waveform pulse bars (#e08a3c)
+  // Theme Teal waveform pulse bars (#14b8a6)
   const bars = [
     { x: 0.25, w: 0.08, h: 0.18 },
     { x: 0.39, w: 0.08, h: 0.34 },
@@ -95,21 +95,21 @@ function samplePixel(nx, ny) {
   for (const bar of bars) {
     const top = centerY - bar.h / 2;
     if (insideRoundedRect(nx, ny, bar.x, top, bar.w, bar.h, 0.035)) {
-      r = 224;
-      g = 138;
-      b = 60;
+      r = 20;
+      g = 184;
+      b = 166;
     }
   }
 
-  // Dual subtitle bars below (#f2f0ec main, #9c968d secondary)
+  // Dual subtitle bars below (#ebeef5 main, #838a9e secondary)
   if (insideRoundedRect(nx, ny, 0.22, 0.67, 0.56, 0.075, 0.035)) {
-    r = 242;
-    g = 240;
-    b = 236;
+    r = 235;
+    g = 238;
+    b = 245;
   } else if (insideRoundedRect(nx, ny, 0.31, 0.78, 0.38, 0.055, 0.025)) {
-    r = 156;
-    g = 150;
-    b = 141;
+    r = 131;
+    g = 138;
+    b = 158;
   }
 
   return [r, g, b, 255];

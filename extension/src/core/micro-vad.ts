@@ -208,7 +208,7 @@ export function createMicroVadSegmenter(config: MicroVadConfig = {}): MicroVadSe
           activeVoicedFrames >= minSpeechFrames ||
           (continuedFromSplit && speechEndFrames.length >= Math.max(2, overlapFrames));
 
-        const tailFrames = activeFrames.slice(-preRollFrames);
+        const tailFrames = preRollFrames > 0 ? activeFrames.slice(-preRollFrames) : [];
         clearSpeechState();
         preRoll = tailFrames;
 

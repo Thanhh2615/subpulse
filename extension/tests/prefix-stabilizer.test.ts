@@ -42,4 +42,16 @@ describe('createPrefixStabilizer', () => {
     expect(step2.stableText).toBe('Chúng tôi');
     expect(step2.unstableText).toBe('đã đến');
   });
+
+  it('does not corrupt single-word Latin interims into spaced characters when more words arrive', () => {
+    const stabilizer = createPrefixStabilizer();
+
+    stabilizer.pushInterim('Hello');
+    const step2 = stabilizer.pushInterim('Hello');
+    expect(step2.stableText).toBe('Hello');
+
+    const step3 = stabilizer.pushInterim('Hello how are you today');
+    expect(step3.stableText).toBe('Hello');
+    expect(step3.unstableText).toBe('how are you today');
+  });
 });

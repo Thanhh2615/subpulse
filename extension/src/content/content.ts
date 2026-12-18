@@ -11,6 +11,10 @@ import {
   isRecord,
   shouldInvalidateTranslationCache,
 } from '../shared/settings';
+import {
+  isEditableEventTarget,
+  matchShortcutCommand,
+} from '../shared/shortcuts';
 import type {
   BilingualContextPair,
   ContentSettingsSnapshot,
@@ -287,6 +291,9 @@ const NATIVE_CC_HIDE_CSS =
     const prev = publicSettings;
     publicSettings = next;
     hud.updateSettings(publicSettings);
+    if (prev.enabled && !publicSettings.enabled) {
+      clearHudSubtitle();
+    }
     scheduler.updateConfig({
       lookaheadSeconds: publicSettings.lookaheadSeconds,
       contextSize: publicSettings.contextWindowSize,
@@ -333,8 +340,11 @@ const NATIVE_CC_HIDE_CSS =
       case 'cycle-backdrop':
         await patchPublicSettings({ hudBackdrop: action.next });
         break;
-      case 'set-pos-y':
-        await patchPublicSettings({ hudPosYPercent: action.percent });
+      case 'set-pos':
+        await patchPublicSettings({
+          hudPosXPercent: action.xPercent,
+          hudPosYPercent: action.yPercent,
+        });
         break;
       case 'open-options':
         await safeSendRuntimeMessage({ type: 'OPEN_OPTIONS' });
@@ -425,6 +435,7 @@ const NATIVE_CC_HIDE_CSS =
       liveCaptionSeq += 1;
       liveCaptionHistory = [];
       scheduler.setCues([]);
+      hud.clearNotice();
       clearHudSubtitle();
       syncHudActive();
       syncNativeCaptionVisibility();
@@ -499,6 +510,20 @@ const NATIVE_CC_HIDE_CSS =
           hud.showNotice(rawMessage.reason);
         }
         break;
+      case 'HUD_REVEAL':
+        hud.reveal(rawMessage.toastText);
+        break;
+      case 'REQUEST_FRAME_REPORT': {
+        const pageContext = publicSettings.autoPageContext
+          ? extractPageContextFromDocument(document)
+          : null;
+        void safeSendRuntimeMessage({
+          type: 'FRAME_REPORT',
+          report: observer.getReport(),
+          pageContext,
+        });
+        break;
+      }
       case 'HUD_SUBTITLE_EVENT':
         if (!isFrameActive || !publicSettings.enabled || isAdPlaying) {
           break;
@@ -521,6 +546,11 @@ const NATIVE_CC_HIDE_CSS =
         applyPublicSettingsUpdate(snapshot.settings);
         break;
       }
+      case 'TRANSLATION_CACHE_CLEARED':
+        liveCaptionHistory = [];
+        lastRenderedSoftKey = '';
+        scheduler.clearTranslations();
+        break;
       case 'HUD_COMMAND':
         if (rawMessage.command === 'toggle-translation') {
           void handleHudAction({ type: 'toggle-enabled' });
@@ -538,6 +568,19 @@ const NATIVE_CC_HIDE_CSS =
     return false;
   };
 
+  function handleShortcutKeyDown(ev: KeyboardEvent): void {
+    if (disposed || ev.repeat || ev.isComposing || isEditableEventTarget(ev.target)) {
+      return;
+    }
+    const command = matchShortcutCommand(ev, publicSettings.shortcuts);
+    if (!command) {
+      return;
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+    void safeSendRuntimeMessage({ type: 'SHORTCUT_TRIGGERED', command });
+  }
+
   function handleBeforeUnload(): void {
     if (isExtensionContextValid()) {
       void safeSendRuntimeMessage({ type: 'FRAME_REMOVED' });
@@ -550,6 +593,7 @@ const NATIVE_CC_HIDE_CSS =
       return;
     }
     disposed = true;
+    window.removeEventListener('keydown', handleShortcutKeyDown, true);
     window.removeEventListener('beforeunload', handleBeforeUnload);
     try {
       chrome.runtime?.onMessage?.removeListener?.(handleRuntimeMessage);
@@ -615,5 +659,6 @@ const NATIVE_CC_HIDE_CSS =
     },
   );
 
+  window.addEventListener('keydown', handleShortcutKeyDown, true);
   window.addEventListener('beforeunload', handleBeforeUnload);
 })();

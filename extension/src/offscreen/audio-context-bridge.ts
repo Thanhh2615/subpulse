@@ -27,12 +27,14 @@ export interface NativeWorkletNodeLike<TNode extends object>
 }
 
 export interface NativeAudioContextLike<TStream, TNode extends object> {
+  readonly state?: string;
   readonly destination: TNode;
   readonly audioWorklet: {
     addModule(moduleURL: string): Promise<void>;
   };
   createMediaStreamSource(stream: TStream): NativeAudioNodeLike<TNode>;
   createGain(): TNode & NativeGainNodeLike<TNode>;
+  resume?: () => Promise<void>;
   close(): Promise<void>;
 }
 
@@ -85,9 +87,14 @@ export function createWebAudioContextBridge<
     nativeSource.connect(resolved);
   }
 
+  const nativeResume = nativeCtx.resume;
   return {
+    get state() {
+      return nativeCtx.state;
+    },
     destination: nativeCtx.destination,
     audioWorklet: nativeCtx.audioWorklet,
+    resume: nativeResume ? () => nativeResume.call(nativeCtx) : undefined,
 
     createMediaStreamSource(stream: TStream): ConnectableNodeLike {
       const nativeSource = nativeCtx.createMediaStreamSource(stream);

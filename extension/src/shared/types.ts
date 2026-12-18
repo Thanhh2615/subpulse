@@ -1,3 +1,5 @@
+import type { ShortcutCommandName, ShortcutMap } from './shortcuts';
+
 export type TranslationMode = 'auto' | 'subtitles' | 'audio';
 
 export type AudioProviderId =
@@ -79,6 +81,7 @@ export interface SubPulseSettings {
   readonly fontSizePx: number;
   readonly hudOpacity: number;
   readonly hudAutoFadeMs: number;
+  readonly hudPosXPercent: number;
   readonly hudPosYPercent: number;
   readonly vadPauseMs: number;
   readonly vadMaxSegmentMs: number;
@@ -98,6 +101,7 @@ export interface SubPulseSettings {
   readonly glossaryText: string;
   readonly autoPageContext: boolean;
   readonly contextWindowSize: number;
+  readonly shortcuts: ShortcutMap;
   readonly keys: ApiKeysConfig;
 }
 
@@ -158,6 +162,19 @@ export type RuntimeMessage =
       readonly reason?: string;
     }
   | {
+      readonly type: 'HUD_REVEAL';
+      readonly toastText?: string;
+    }
+  | {
+      readonly type: 'REQUEST_FRAME_REPORT';
+    }
+  | {
+      readonly type: 'SET_HUD_VISIBILITY';
+      readonly tabId: number;
+      readonly visible: boolean;
+      readonly reveal?: boolean;
+    }
+  | {
       readonly type: 'HUD_SUBTITLE_EVENT';
       readonly payload: HudSubtitlePayload;
     }
@@ -177,11 +194,11 @@ export type RuntimeMessage =
     }
   | {
       readonly type: 'HUD_COMMAND';
-      readonly command:
-        | 'toggle-translation'
-        | 'toggle-bilingual'
-        | 'toggle-hud'
-        | 'toggle-lock';
+      readonly command: ShortcutCommandName;
+    }
+  | {
+      readonly type: 'SHORTCUT_TRIGGERED';
+      readonly command: ShortcutCommandName;
     }
   | {
       readonly type: 'GET_TAB_STATUS';
@@ -225,8 +242,19 @@ export type RuntimeMessage =
       readonly type: 'PING_OFFSCREEN';
     }
   | {
+      readonly type: 'OFFSCREEN_GET_STATE';
+    }
+  | {
       readonly type: 'CLEAR_TRANSLATION_CACHE';
+    }
+  | {
+      readonly type: 'TRANSLATION_CACHE_CLEARED';
     };
+
+export interface OffscreenCaptureState {
+  readonly capturing: boolean;
+  readonly tabId: number;
+}
 
 export interface TranslateBatchResponse {
   readonly ok: boolean;
@@ -244,6 +272,12 @@ export interface TabStatusResponse {
   readonly hasSubtitles: boolean;
   readonly hasVideo: boolean;
   readonly lastError: string | null;
+}
+
+export interface SetHudVisibilityResponse {
+  readonly ok: boolean;
+  readonly hudVisible: boolean;
+  readonly error?: string;
 }
 
 export interface ContentSettingsSnapshot {

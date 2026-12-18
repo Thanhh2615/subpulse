@@ -293,6 +293,9 @@ export function createGeminiLiveAdapter(
   }
 
   function emit(ev: ProviderEvent): void {
+    if (closedByCaller) {
+      return;
+    }
     callbacks?.onEvent(ev);
   }
 
@@ -400,14 +403,29 @@ export function createGeminiLiveAdapter(
     maybeFlushBufferedSpeech(rms, isVoiced, batchStartMs, batchDurationMs);
   }
 
+  function clearScheduledReconnects(): void {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (goAwayTimer) {
+      clearTimeout(goAwayTimer);
+      goAwayTimer = null;
+    }
+  }
+
   function scheduleReconnect(): void {
     if (closedByCaller || reconnectAttempts >= 4) {
+      return;
+    }
+    if (goAwayTimer || reconnectTimer) {
       return;
     }
     reconnectAttempts += 1;
     const delayMs = Math.min(8000, 1000 * 2 ** (reconnectAttempts - 1));
     emit({ kind: 'status', telemetryMode: 'RECONNECTING' });
     reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
       if (!closedByCaller && callbacks) {
         void openSocket();
       }
@@ -431,7 +449,7 @@ export function createGeminiLiveAdapter(
       });
       return;
     }
-    if (!closedByCaller && code !== 1000) {
+    if (!closedByCaller) {
       scheduleReconnect();
     }
   }
@@ -630,6 +648,10 @@ export function createGeminiLiveAdapter(
         if (closedByCaller || goAwayTimer || !callbacks) {
           return;
         }
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
         goAwayTimer = setTimeout(() => {
           goAwayTimer = null;
           if (closedByCaller || !callbacks) {
@@ -705,7 +727,7 @@ export function createGeminiLiveAdapter(
           return;
         }
         if (typeof Blob !== 'undefined' && ev.data instanceof Blob) {
-          void ev.data.text().then(handleTextPayload);
+          void ev.data.text().then(handleTextPayload).catch(() => {});
         }
       };
 
@@ -723,6 +745,15 @@ export function createGeminiLiveAdapter(
         }
         if (!errorGraceTimer && !handshakeSettled) {
           errorGraceTimer = setTimeout(() => {
+            proactivelyClosedSockets.add(socket);
+            if (ws === socket) {
+              ws = null;
+            }
+            try {
+              socket.close(1000, 'handshake transport error');
+            } catch {
+              // Ignore close error on failed socket
+            }
             finishHandshake({
               kind: 'fatal',
               code: 'CONNECTION_ERROR',
@@ -844,8 +875,21 @@ export function createGeminiLiveAdapter(
     deliveryMode: 'pcm-stream',
 
     async connect(nextCallbacks: AudioAdapterCallbacks): Promise<void> {
+      clearScheduledReconnects();
+      abortActiveHandshake?.();
+      abortActiveHandshake = null;
+      if (ws) {
+        proactivelyClosedSockets.add(ws);
+        try {
+          ws.close(1000, 'reconnect');
+        } catch {
+          // Ignore close error on previous socket
+        }
+        ws = null;
+      }
       callbacks = nextCallbacks;
       closedByCaller = false;
+      reconnectAttempts = 0;
       useAdvancedSetup = true;
       advancedConfigFallbackTried = false;
       modalityFallbackTried = false;

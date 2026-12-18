@@ -51,6 +51,7 @@ function buildProviderAdapter(
         apiKey: settings.keys.deepgramApiKey,
         sourceLang: settings.sourceLang,
         targetLang: settings.targetLang,
+        endpointingMs: settings.vadPauseMs,
         translator,
         translationContext,
       });
@@ -191,6 +192,13 @@ chrome.runtime.onMessage.addListener(
       sendResponse({ ok: true });
       return false;
     }
+    if (message.type === 'OFFSCREEN_GET_STATE') {
+      sendResponse({
+        capturing: pipeline.isRunning(),
+        tabId: pipeline.isRunning() ? activeTabId : 0,
+      });
+      return false;
+    }
     if (message.type === 'OFFSCREEN_START_CAPTURE') {
       activeTabId = message.tabId;
       void pipeline
@@ -214,8 +222,11 @@ chrome.runtime.onMessage.addListener(
         () => sendResponse({ ok: true }),
         (err: unknown) => {
           console.error('[SubPulse:Offscreen] Failed to update pipeline settings', err);
+          const code =
+            err instanceof PipelineStartError ? err.code : 'CONNECTION_ERROR';
           sendResponse({
             ok: false,
+            code,
             error: err instanceof Error ? err.message : 'Settings update failed',
           });
         },
@@ -224,7 +235,10 @@ chrome.runtime.onMessage.addListener(
     }
     if (message.type === 'OFFSCREEN_STOP_CAPTURE') {
       activeTabId = 0;
-      void pipeline.stop().then(() => sendResponse({ ok: true }));
+      void pipeline
+        .stop()
+        .then(() => sendResponse({ ok: true }))
+        .catch(() => sendResponse({ ok: false }));
       return true;
     }
     return false;

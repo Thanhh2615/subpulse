@@ -71,6 +71,7 @@ export function createLookaheadScheduler(
   const nowFn = config.nowMs ?? (() => Date.now());
   let consecutiveErrors = 0;
   let retryNotBeforeMs = 0;
+  let disposed = false;
 
   function getEffectiveConcurrency(): number {
     return Math.max(1, Math.round(config.maxConcurrency ?? (contextSize === 0 ? 2 : 1)));
@@ -165,6 +166,7 @@ export function createLookaheadScheduler(
   function scheduleWindow(fromSec: number, limitCount?: number): void {
     const effectiveConcurrency = getEffectiveConcurrency();
     if (
+      disposed ||
       cues.length === 0 ||
       nowFn() < retryNotBeforeMs ||
       activeControllers.size >= effectiveConcurrency
@@ -235,10 +237,12 @@ export function createLookaheadScheduler(
 
     const handleFailure = (err: unknown): void => {
       activeControllers.delete(controller);
-      for (const idx of pendingIndices) {
-        inFlightIndices.delete(idx);
+      if (batchGen === generation) {
+        for (const idx of pendingIndices) {
+          inFlightIndices.delete(idx);
+        }
       }
-      if (!controller.signal.aborted && batchGen === generation) {
+      if (!disposed && !controller.signal.aborted && batchGen === generation) {
         consecutiveErrors += 1;
         const expDelay = Math.min(30_000, baseBackoffMs * 2 ** (consecutiveErrors - 1));
         const retryAfterMs = extractRetryAfterMs(err);
@@ -253,13 +257,15 @@ export function createLookaheadScheduler(
         .translateBatch(items, contextLines, controller.signal, contextPairs)
         .then((results) => {
           activeControllers.delete(controller);
-          for (const idx of pendingIndices) {
-            inFlightIndices.delete(idx);
+          if (batchGen === generation) {
+            for (const idx of pendingIndices) {
+              inFlightIndices.delete(idx);
+            }
           }
-          if (batchGen !== generation || controller.signal.aborted) {
+          if (disposed || batchGen !== generation || controller.signal.aborted) {
             return;
           }
-          resetErrorBackoff();
+          let newlyTranslatedCount = 0;
           for (let offset = 0; offset < pendingIndices.length; offset += 1) {
             const idx = pendingIndices[offset];
             if (idx === undefined) {
@@ -268,7 +274,12 @@ export function createLookaheadScheduler(
             const translated = results[offset];
             if (typeof translated === 'string' && translated.length > 0) {
               translations.set(idx, translated);
+              newlyTranslatedCount += 1;
             }
+          }
+
+          if (newlyTranslatedCount > 0) {
+            resetErrorBackoff();
           }
 
           const currentIdx = findCueIndexAt(lastPlaybackSec);
@@ -279,7 +290,7 @@ export function createLookaheadScheduler(
             }
           }
 
-          if (getEffectiveConcurrency() > 1) {
+          if (newlyTranslatedCount > 0) {
             scheduleWindow(lastPlaybackSec);
           }
         })
@@ -296,6 +307,9 @@ export function createLookaheadScheduler(
 
   return {
     setCues(nextCues: readonly SubtitleCue[], currentTimeSec?: number): void {
+      if (disposed) {
+        return;
+      }
       if (typeof currentTimeSec === 'number' && Number.isFinite(currentTimeSec)) {
         lastPlaybackSec = Math.max(0, currentTimeSec);
       }
@@ -337,6 +351,9 @@ export function createLookaheadScheduler(
     },
 
     clearTranslations(): void {
+      if (disposed) {
+        return;
+      }
       generation += 1;
       abortAllInFlight();
       resetErrorBackoff();
@@ -357,6 +374,9 @@ export function createLookaheadScheduler(
     },
 
     updatePlaybackTime(currentTimeSec: number): ActiveCueResult | null {
+      if (disposed) {
+        return null;
+      }
       lastPlaybackSec = currentTimeSec;
       scheduleWindow(currentTimeSec);
       const idx = findCueIndexAt(currentTimeSec);
@@ -364,6 +384,9 @@ export function createLookaheadScheduler(
     },
 
     onSeek(targetSec: number): ActiveCueResult | null {
+      if (disposed) {
+        return null;
+      }
       generation += 1;
       abortAllInFlight();
       resetErrorBackoff();
@@ -374,6 +397,7 @@ export function createLookaheadScheduler(
     },
 
     dispose(): void {
+      disposed = true;
       generation += 1;
       abortAllInFlight();
     },

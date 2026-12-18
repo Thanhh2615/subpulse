@@ -130,8 +130,12 @@ export function createGeminiAudioVadAdapter(
   let recentContextPairs: BilingualContextPair[] = [];
   let activeController: AbortController | null = null;
   const contextWindowSize = config.translationContext?.contextWindowSize ?? 4;
+  const requestTimeoutMs = 15_000;
 
   function emit(ev: ProviderEvent): void {
+    if (closed) {
+      return;
+    }
     callbacks?.onEvent(ev);
   }
 
@@ -169,6 +173,7 @@ export function createGeminiAudioVadAdapter(
 
       const controller = new AbortController();
       activeController = controller;
+      const timeoutId = setTimeout(() => controller.abort(), requestTimeoutMs);
 
       try {
         const res = await fetchFn(endpoint, {
@@ -246,10 +251,10 @@ export function createGeminiAudioVadAdapter(
         if (!parsed.translated) {
           return;
         }
-        if (
-          isLikelyHallucination(parsed.translated) ||
-          (parsed.original && isLikelyHallucination(parsed.original))
-        ) {
+        const origTrimmed = parsed.original.trim();
+        const origIsHallucination =
+          origTrimmed.length >= 2 && isLikelyHallucination(origTrimmed);
+        if (isLikelyHallucination(parsed.translated) || origIsHallucination) {
           return;
         }
 
@@ -286,6 +291,7 @@ export function createGeminiAudioVadAdapter(
               : '[SubPulse:GeminiAudioVad] Audio translation request failed',
         });
       } finally {
+        clearTimeout(timeoutId);
         if (activeController === controller) {
           activeController = null;
         }
@@ -293,6 +299,9 @@ export function createGeminiAudioVadAdapter(
     },
 
     updateLanguages(nextSource: string, nextTarget: string): void {
+      if (nextTarget !== targetLang) {
+        recentContextPairs = [];
+      }
       sourceLang = nextSource;
       targetLang = nextTarget;
     },

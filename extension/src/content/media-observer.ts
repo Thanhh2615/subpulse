@@ -48,6 +48,16 @@ interface TimedTextTrackMeta {
   readonly trackKey: string;
 }
 
+function isYouTubeTimedTextHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return (
+    lower === 'youtube.com' ||
+    lower.endsWith('.youtube.com') ||
+    lower === 'googlevideo.com' ||
+    lower.endsWith('.googlevideo.com')
+  );
+}
+
 function parseTimedTextTrackMeta(rawUrl: string): TimedTextTrackMeta | null {
   try {
     const parsedUrl = new URL(rawUrl, 'https://localhost');
@@ -60,6 +70,9 @@ function parseTimedTextTrackMeta(rawUrl: string): TimedTextTrackMeta | null {
     const kind = parsedUrl.searchParams.get('kind') ?? '';
     const vssId = parsedUrl.searchParams.get('vssId') ?? '';
     const name = parsedUrl.searchParams.get('name') ?? '';
+    if (!isYouTubeTimedTextHost(parsedUrl.hostname) && !videoId && !lang) {
+      return null;
+    }
     return {
       videoId,
       lang,
@@ -196,6 +209,19 @@ function extractVisibleDomCaption(): string {
   return '';
 }
 
+function normalizeNavigationKey(rawHref: string): string {
+  try {
+    const parsed = new URL(rawHref);
+    parsed.hash = '';
+    if (parsed.searchParams.has('v')) {
+      parsed.searchParams.delete('t');
+    }
+    return parsed.href;
+  } catch {
+    return rawHref;
+  }
+}
+
 export function createMediaObserver(
   callbacks: MediaObserverCallbacks,
 ): MediaObserver {
@@ -207,13 +233,15 @@ export function createMediaObserver(
   let hasLiveDomCaption = false;
   let lastLiveDomCaption = '';
   let liveDomTimer: ReturnType<typeof setTimeout> | null = null;
-  let lastHref = typeof window !== 'undefined' ? window.location.href : '';
+  let lastNavKey =
+    typeof window !== 'undefined' ? normalizeNavigationKey(window.location.href) : '';
   let mutationObserver: MutationObserver | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let mediaCleanup: (() => void) | null = null;
   let lastReportJson = '';
   let lastAdPlaying = false;
   let rescanQueued = false;
+  let started = false;
   let disposed = false;
 
   function checkAdState(): void {
@@ -254,12 +282,15 @@ export function createMediaObserver(
   }
 
   function resetForNavigation(nextHref: string): void {
-    lastHref = nextHref;
+    const nextNavKey = normalizeNavigationKey(nextHref);
+    if (nextNavKey && nextNavKey === lastNavKey) {
+      return;
+    }
+    lastNavKey = nextNavKey;
     if (liveDomTimer) {
       clearTimeout(liveDomTimer);
       liveDomTimer = null;
     }
-    const hadAnySub = allCues.length > 0 || hasLiveDomCaption;
     const wasAdPlaying = lastAdPlaying;
     allCues = [];
     activeTrackKey = null;
@@ -268,9 +299,7 @@ export function createMediaObserver(
     hasLiveDomCaption = false;
     lastLiveDomCaption = '';
     lastAdPlaying = false;
-    if (hadAnySub) {
-      callbacks.onNavigationReset?.();
-    }
+    callbacks.onNavigationReset?.();
     if (wasAdPlaying) {
       callbacks.onAdStateChange?.(false);
     }
@@ -344,39 +373,49 @@ export function createMediaObserver(
 
   function harvestTextTracks(media: HTMLMediaElement): void {
     const tracks = media.textTracks;
-    if (!tracks) {
+    if (!tracks || tracks.length === 0) {
+      return;
+    }
+    const subtitleTracks: TextTrack[] = [];
+    for (let i = 0; i < tracks.length; i += 1) {
+      const track = tracks[i];
+      if (track && (track.kind === 'subtitles' || track.kind === 'captions')) {
+        subtitleTracks.push(track);
+      }
+    }
+    if (subtitleTracks.length === 0) {
+      return;
+    }
+
+    const showingTrack = subtitleTracks.find((t) => t.mode === 'showing');
+    const hiddenWithCues = subtitleTracks.find(
+      (t) => t.mode === 'hidden' && t.cues && t.cues.length > 0,
+    );
+    const chosen = showingTrack ?? hiddenWithCues ?? subtitleTracks[0];
+    if (!chosen) {
+      return;
+    }
+    if (chosen.mode === 'disabled') {
+      chosen.mode = 'hidden';
+    }
+    const cues = chosen.cues;
+    if (!cues) {
       return;
     }
     const extracted: SubtitleCue[] = [];
-    for (let i = 0; i < tracks.length; i += 1) {
-      const track = tracks[i];
-      if (!track) {
+    for (let j = 0; j < cues.length; j += 1) {
+      const cue = cues[j];
+      if (!cue) {
         continue;
       }
-      if (
-        (track.kind === 'subtitles' || track.kind === 'captions') &&
-        track.mode === 'disabled'
-      ) {
-        track.mode = 'hidden';
-      }
-      const cues = track.cues;
-      if (!cues) {
-        continue;
-      }
-      for (let j = 0; j < cues.length; j += 1) {
-        const cue = cues[j];
-        if (!cue) {
-          continue;
-        }
-        const rawText = 'text' in cue && typeof cue.text === 'string' ? cue.text : '';
-        const cleaned = stripTrackCueHtml(rawText);
-        if (cleaned && cue.endTime > cue.startTime) {
-          extracted.push({
-            startSec: Math.round(cue.startTime * 1000) / 1000,
-            endSec: Math.round(cue.endTime * 1000) / 1000,
-            text: cleaned,
-          });
-        }
+      const rawText = 'text' in cue && typeof cue.text === 'string' ? cue.text : '';
+      const cleaned = stripTrackCueHtml(rawText);
+      if (cleaned && cue.endTime > cue.startTime) {
+        extracted.push({
+          startSec: Math.round(cue.startTime * 1000) / 1000,
+          endSec: Math.round(cue.endTime * 1000) / 1000,
+          text: cleaned,
+        });
       }
     }
     mergeCues(extracted);
@@ -430,7 +469,10 @@ export function createMediaObserver(
     if (disposed) {
       return;
     }
-    if (typeof window !== 'undefined' && window.location.href !== lastHref) {
+    if (
+      typeof window !== 'undefined' &&
+      normalizeNavigationKey(window.location.href) !== lastNavKey
+    ) {
       resetForNavigation(window.location.href);
     }
     checkAdState();
@@ -527,6 +569,10 @@ export function createMediaObserver(
 
   return {
     start(): void {
+      if (started) {
+        return;
+      }
+      started = true;
       disposed = false;
       rescanQueued = false;
       lastAdPlaying = false;
@@ -568,9 +614,17 @@ export function createMediaObserver(
     },
 
     dispose(): void {
+      started = false;
       disposed = true;
       rescanQueued = false;
       lastAdPlaying = false;
+      allCues = [];
+      activeTrackKey = null;
+      activeTrackIsAutoTranslated = false;
+      lastNonYtUrl = '';
+      hasLiveDomCaption = false;
+      lastLiveDomCaption = '';
+      lastReportJson = '';
       window.removeEventListener('message', handleWindowMessage);
       document.removeEventListener('fullscreenchange', handleFullscreenEvent);
       document.removeEventListener('webkitfullscreenchange', handleFullscreenEvent);

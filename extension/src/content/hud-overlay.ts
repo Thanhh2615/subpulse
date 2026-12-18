@@ -18,7 +18,11 @@ export type HudAction =
   | { readonly type: 'toggle-hidden' }
   | { readonly type: 'font-delta'; readonly delta: number }
   | { readonly type: 'cycle-backdrop'; readonly next: HudBackdrop }
-  | { readonly type: 'set-pos-y'; readonly percent: number }
+  | {
+      readonly type: 'set-pos';
+      readonly xPercent: number;
+      readonly yPercent: number;
+    }
   | { readonly type: 'open-options' };
 
 export type PublicHudSettings = Omit<SubPulseSettings, 'keys'>;
@@ -33,6 +37,7 @@ export interface HudOverlay {
   mountForFullscreen(fullscreenElement: Element | null): void;
   updateSettings(settings: PublicHudSettings): void;
   renderSubtitle(payload: HudSubtitlePayload): void;
+  reveal(toastText?: string): void;
   showNotice(message: string): void;
   clearNotice(): void;
   dispose(): void;
@@ -53,6 +58,26 @@ export function createHudOverlay(config: HudOverlayConfig): HudOverlay {
   let railOpen = false;
   let capsuleHovered = false;
   let dragging = false;
+  let dragPointerId: number | null = null;
+  let dragCaptureTarget: Element | null = null;
+  let dragStartClientX = 0;
+  let dragStartClientY = 0;
+  let dragStartOffsetX = 0;
+  let dragStartOffsetY = 0;
+  let revealToastTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearRevealToastTimer(): void {
+    if (revealToastTimer !== null) {
+      clearTimeout(revealToastTimer);
+      revealToastTimer = null;
+    }
+  }
+  let dragMaxTravelX = 0;
+  let dragMaxTravelY = 0;
+  let dragPendingDx = 0;
+  let dragPendingDy = 0;
+  let dragMoved = false;
+  let dragRafId: number | null = null;
   let autoFadeTimer: ReturnType<typeof setTimeout> | null = null;
   let lastLoggedKey = '';
   let lastRenderedPayload: HudSubtitlePayload | null = null;
@@ -124,7 +149,7 @@ export function createHudOverlay(config: HudOverlayConfig): HudOverlay {
 
   const dragGrip = document.createElement('span');
   dragGrip.className = 'sp-drag-grip';
-  dragGrip.title = 'Kéo lên xuống để đặt vị trí phụ đề';
+  dragGrip.title = 'Kéo tự do toàn màn hình (nhấp đúp để đặt lại vị trí mặc định)';
   dragGrip.textContent = '::';
 
   const telemetryPill = document.createElement('span');
@@ -208,10 +233,24 @@ export function createHudOverlay(config: HudOverlayConfig): HudOverlay {
     }, settings.hudAutoFadeMs);
   }
 
+  function syncStagePosition(xPercent: number, yPercent: number): void {
+    const clampedX = Math.min(100, Math.max(0, Math.round(xPercent * 10) / 10));
+    const clampedY = Math.min(100, Math.max(0, Math.round(yPercent * 10) / 10));
+    root.style.setProperty('--sp-pos-x', `${clampedX}%`);
+    root.style.setProperty('--sp-pos-y', `${clampedY}%`);
+    stage.setAttribute('data-toast-side', clampedY < 22 ? 'bottom' : 'top');
+    stage.setAttribute(
+      'data-toast-align',
+      clampedX < 25 ? 'left' : clampedX > 75 ? 'right' : 'center',
+    );
+  }
+
   function applySettingsToDom(): void {
     root.style.setProperty('--sp-font', `${settings.fontSizePx}px`);
     root.style.setProperty('--sp-opacity', String(settings.hudOpacity));
-    root.style.setProperty('--sp-pos-y', `${settings.hudPosYPercent}%`);
+    if (!dragging) {
+      syncStagePosition(settings.hudPosXPercent, settings.hudPosYPercent);
+    }
 
     root.classList.toggle('sp-hidden', !settings.hudVisible);
     subBand.setAttribute('data-backdrop', settings.hudBackdrop);
@@ -333,30 +372,213 @@ export function createHudOverlay(config: HudOverlayConfig): HudOverlay {
   toastEl.addEventListener('mouseenter', onCapsuleEnter);
   toastEl.addEventListener('mouseleave', onCapsuleLeave);
 
+  function flushDragVisualDelta(): void {
+    dragRafId = null;
+    if (!dragging) {
+      return;
+    }
+    stage.style.setProperty('--sp-drag-dx', `${Math.round(dragPendingDx)}px`);
+    stage.style.setProperty('--sp-drag-dy', `${Math.round(dragPendingDy)}px`);
+  }
+
+  function clampNumber(value: number, min: number, max: number): number {
+    return Math.min(max, Math.max(min, value));
+  }
+
+  function finishDrag(commitPosition: boolean): void {
+    if (!dragging) {
+      return;
+    }
+    if (dragRafId !== null) {
+      cancelAnimationFrame(dragRafId);
+      dragRafId = null;
+    }
+    if (dragCaptureTarget && dragPointerId !== null) {
+      try {
+        if ('releasePointerCapture' in dragCaptureTarget && typeof dragCaptureTarget.releasePointerCapture === 'function') {
+          dragCaptureTarget.releasePointerCapture(dragPointerId);
+        }
+      } catch {
+        // Ignore synthetic or already-released pointer capture
+      }
+    }
+    dragging = false;
+    dragPointerId = null;
+    dragCaptureTarget = null;
+    stage.removeAttribute('data-dragging');
+    capsule.removeAttribute('data-dragging');
+    stage.style.setProperty('--sp-drag-dx', '0px');
+    stage.style.setProperty('--sp-drag-dy', '0px');
+
+    const prevX = settings.hudPosXPercent;
+    const prevY = settings.hudPosYPercent;
+    const finalOffsetX = clampNumber(dragStartOffsetX + dragPendingDx, 0, dragMaxTravelX);
+    const finalOffsetY = clampNumber(dragStartOffsetY + dragPendingDy, 0, dragMaxTravelY);
+    const nextX =
+      dragMaxTravelX > 0
+        ? Math.round((finalOffsetX / dragMaxTravelX) * 1000) / 10
+        : prevX;
+    const nextY =
+      dragMaxTravelY > 0
+        ? Math.round((finalOffsetY / dragMaxTravelY) * 1000) / 10
+        : prevY;
+
+    const moved = dragMoved;
+    dragMoved = false;
+    dragPendingDx = 0;
+    dragPendingDy = 0;
+
+    if (commitPosition && moved) {
+      settings = {
+        ...settings,
+        hudPosXPercent: nextX,
+        hudPosYPercent: nextY,
+      };
+      syncStagePosition(nextX, nextY);
+      if (nextX !== prevX || nextY !== prevY) {
+        config.onAction({
+          type: 'set-pos',
+          xPercent: nextX,
+          yPercent: nextY,
+        });
+      }
+    } else {
+      syncStagePosition(settings.hudPosXPercent, settings.hudPosYPercent);
+    }
+    bumpCapsuleVisibility();
+  }
+
   const onPointerMoveDrag = (ev: PointerEvent) => {
     if (!dragging || settings.hudLocked) {
       return;
     }
-    const vh = Math.max(100, window.innerHeight || 720);
-    const percent = Math.min(92, Math.max(4, Math.round((ev.clientY / vh) * 100)));
-    root.style.setProperty('--sp-pos-y', `${percent}%`);
-    config.onAction({ type: 'set-pos-y', percent });
+    if (dragPointerId !== null && typeof ev.pointerId === 'number' && ev.pointerId !== dragPointerId) {
+      return;
+    }
+    const rawDx = ev.clientX - dragStartClientX;
+    const rawDy = ev.clientY - dragStartClientY;
+    const nextOffsetX = clampNumber(dragStartOffsetX + rawDx, 0, dragMaxTravelX);
+    const nextOffsetY = clampNumber(dragStartOffsetY + rawDy, 0, dragMaxTravelY);
+    dragPendingDx = nextOffsetX - dragStartOffsetX;
+    dragPendingDy = nextOffsetY - dragStartOffsetY;
+    if (Math.abs(rawDx) > 1 || Math.abs(rawDy) > 1) {
+      dragMoved = true;
+    }
+
+    if (typeof requestAnimationFrame === 'function') {
+      if (dragRafId === null) {
+        dragRafId = requestAnimationFrame(flushDragVisualDelta);
+      }
+    } else {
+      flushDragVisualDelta();
+    }
   };
-  const onPointerUpDrag = () => {
-    dragging = false;
+
+  const onPointerUpDrag = (ev: PointerEvent) => {
+    if (!dragging) {
+      return;
+    }
+    if (settings.hudLocked) {
+      finishDrag(false);
+      return;
+    }
+    if (dragPointerId !== null && typeof ev.pointerId === 'number' && ev.pointerId !== dragPointerId) {
+      return;
+    }
+    const rawDx = ev.clientX - dragStartClientX;
+    const rawDy = ev.clientY - dragStartClientY;
+    const nextOffsetX = clampNumber(dragStartOffsetX + rawDx, 0, dragMaxTravelX);
+    const nextOffsetY = clampNumber(dragStartOffsetY + rawDy, 0, dragMaxTravelY);
+    dragPendingDx = nextOffsetX - dragStartOffsetX;
+    dragPendingDy = nextOffsetY - dragStartOffsetY;
+    if (Math.abs(rawDx) > 1 || Math.abs(rawDy) > 1) {
+      dragMoved = true;
+    }
+    finishDrag(true);
   };
-  dragGrip.addEventListener('pointerdown', (ev) => {
+
+  const onPointerCancelDrag = () => {
+    finishDrag(false);
+  };
+
+  function beginDrag(ev: PointerEvent, targetEl: Element): void {
     if (settings.hudLocked) {
       return;
     }
+    if (typeof ev.button === 'number' && ev.button !== 0) {
+      return;
+    }
+    const boundsRect = root.getBoundingClientRect();
+    const stageRect = stage.getBoundingClientRect();
+    const boundsW = boundsRect.width > 0 ? boundsRect.width : Math.max(100, (window.innerWidth || 1280) - 24);
+    const boundsH = boundsRect.height > 0 ? boundsRect.height : Math.max(100, (window.innerHeight || 720) - 24);
+    const stageW = stageRect.width > 0 ? stageRect.width : Math.min(360, boundsW * 0.5);
+    const stageH = stageRect.height > 0 ? stageRect.height : 64;
+
+    dragMaxTravelX = Math.max(0, boundsW - stageW);
+    dragMaxTravelY = Math.max(0, boundsH - stageH);
+    dragStartOffsetX = (settings.hudPosXPercent / 100) * dragMaxTravelX;
+    dragStartOffsetY = (settings.hudPosYPercent / 100) * dragMaxTravelY;
+    dragStartClientX = ev.clientX;
+    dragStartClientY = ev.clientY;
+    dragPendingDx = 0;
+    dragPendingDy = 0;
+    dragMoved = false;
     dragging = true;
+    dragPointerId = typeof ev.pointerId === 'number' ? ev.pointerId : null;
+    dragCaptureTarget = targetEl;
+
+    stage.setAttribute('data-dragging', 'true');
+    capsule.setAttribute('data-dragging', 'true');
+    if (dragPointerId !== null) {
+      try {
+        if ('setPointerCapture' in targetEl && typeof targetEl.setPointerCapture === 'function') {
+          targetEl.setPointerCapture(dragPointerId);
+        }
+      } catch {
+        // Ignore synthetic PointerEvents without active pointer id
+      }
+    }
     ev.preventDefault();
+    bumpCapsuleVisibility();
+  }
+
+  dragGrip.addEventListener('pointerdown', (ev) => {
+    beginDrag(ev, dragGrip);
+  });
+
+  capsule.addEventListener('pointerdown', (ev) => {
+    const target = ev.target;
+    if (target instanceof Element && (target.closest('button') || target === dragGrip)) {
+      return;
+    }
+    beginDrag(ev, capsule);
+  });
+
+  dragGrip.addEventListener('dblclick', (ev) => {
+    if (settings.hudLocked) {
+      return;
+    }
+    ev.preventDefault();
+    settings = {
+      ...settings,
+      hudPosXPercent: 50,
+      hudPosYPercent: 84,
+    };
+    syncStagePosition(50, 84);
+    config.onAction({
+      type: 'set-pos',
+      xPercent: 50,
+      yPercent: 84,
+    });
   });
 
   const onMouseActivity = () => bumpCapsuleVisibility();
   window.addEventListener('mousemove', onMouseActivity, { passive: true });
   window.addEventListener('pointermove', onPointerMoveDrag, { passive: true });
   window.addEventListener('pointerup', onPointerUpDrag, { passive: true });
+  window.addEventListener('pointercancel', onPointerCancelDrag, { passive: true });
+  window.addEventListener('blur', onPointerCancelDrag, { passive: true });
 
   applySettingsToDom();
   bumpCapsuleVisibility();
@@ -458,10 +680,38 @@ export function createHudOverlay(config: HudOverlayConfig): HudOverlay {
     },
 
     updateSettings(nextSettings: PublicHudSettings): void {
+      const prevVisible = settings.hudVisible;
+      const prevFadeMs = settings.hudAutoFadeMs;
       settings = nextSettings;
+      if (settings.hudLocked && dragging) {
+        finishDrag(false);
+      }
       applySettingsToDom();
       if (lastRenderedPayload) {
         applySubtitleTextToDom(lastRenderedPayload);
+      }
+      if (!prevVisible && settings.hudVisible) {
+        bumpCapsuleVisibility();
+      } else if (
+        prevFadeMs !== settings.hudAutoFadeMs &&
+        capsule.getAttribute('data-faded') !== 'true'
+      ) {
+        bumpCapsuleVisibility();
+      }
+    },
+
+    reveal(toastText?: string): void {
+      bumpCapsuleVisibility();
+      if (toastText && subBand.getAttribute('data-empty') === 'true') {
+        clearRevealToastTimer();
+        toastMsg.textContent = toastText;
+        toastEl.setAttribute('data-visible', 'true');
+        revealToastTimer = setTimeout(() => {
+          revealToastTimer = null;
+          if (toastMsg.textContent === toastText) {
+            toastEl.setAttribute('data-visible', 'false');
+          }
+        }, 2600);
       }
     },
 
@@ -488,16 +738,24 @@ export function createHudOverlay(config: HudOverlayConfig): HudOverlay {
     },
 
     showNotice(message: string): void {
+      clearRevealToastTimer();
       toastMsg.textContent = message;
       toastEl.setAttribute('data-visible', 'true');
       bumpCapsuleVisibility();
     },
 
     clearNotice(): void {
+      clearRevealToastTimer();
       toastEl.setAttribute('data-visible', 'false');
     },
 
     dispose(): void {
+      clearRevealToastTimer();
+      if (dragRafId !== null) {
+        cancelAnimationFrame(dragRafId);
+        dragRafId = null;
+      }
+      dragging = false;
       if (autoFadeTimer) {
         clearTimeout(autoFadeTimer);
         autoFadeTimer = null;
@@ -505,6 +763,8 @@ export function createHudOverlay(config: HudOverlayConfig): HudOverlay {
       window.removeEventListener('mousemove', onMouseActivity);
       window.removeEventListener('pointermove', onPointerMoveDrag);
       window.removeEventListener('pointerup', onPointerUpDrag);
+      window.removeEventListener('pointercancel', onPointerCancelDrag);
+      window.removeEventListener('blur', onPointerCancelDrag);
       host.remove();
     },
   };

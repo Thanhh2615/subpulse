@@ -299,4 +299,97 @@ describe('createDeepgramLiveAdapter', () => {
 
     adapter.close();
   });
+
+  it('does not leak previous utterance lastStableTranslated into the next utterance and reports unexpected disconnects', async () => {
+    const fake = createFakeWs();
+    const events: ProviderEvent[] = [];
+    let callIdx = 0;
+
+    const translateBatch = vi.fn(async (items: readonly string[]) => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return ['VI:Old utterance stable'];
+      }
+      if (callIdx === 2) {
+        return ['VI:Old utterance full'];
+      }
+      // Next utterance final returns empty translation -> must fall back to its OWN original text, NOT Old utterance stable!
+      return [''];
+    });
+
+    const adapter = createDeepgramLiveAdapter({
+      apiKey: 'dg-secret',
+      sourceLang: 'en',
+      targetLang: 'vi',
+      translator: { translateBatch },
+      wsFactory: () => {
+        queueMicrotask(() => fake.emitOpen());
+        return fake.ws;
+      },
+    });
+
+    await adapter.connect({ onEvent: (e) => events.push(e) });
+
+    // Utterance 1 stabilizes an interim then finalizes
+    fake.emitMessage({
+      is_final: false,
+      channel: { alternatives: [{ transcript: 'Old utterance alpha' }] },
+    });
+    fake.emitMessage({
+      is_final: false,
+      channel: { alternatives: [{ transcript: 'Old utterance beta' }] },
+    });
+    await vi.waitFor(() => {
+      expect(events.some((e) => e.kind === 'interim')).toBe(true);
+    });
+    fake.emitMessage({
+      is_final: true,
+      speech_final: true,
+      channel: { alternatives: [{ transcript: 'Old utterance complete' }] },
+    });
+    await vi.waitFor(() => {
+      expect(events.filter((e) => e.kind === 'final')).toHaveLength(1);
+    });
+
+    // Utterance 2 finalizes with empty translator output -> must NOT reuse Utterance 1's lastStableTranslated!
+    fake.emitMessage({
+      is_final: true,
+      speech_final: true,
+      channel: { alternatives: [{ transcript: 'Brand new sentence' }] },
+    });
+    await vi.waitFor(() => {
+      expect(events.filter((e) => e.kind === 'final')).toHaveLength(2);
+    });
+    const finals = events.filter(
+      (e): e is Extract<ProviderEvent, { readonly kind: 'interim' | 'final' }> =>
+        e.kind === 'final',
+    );
+    expect(finals[1]?.translatedText).toBe('Brand new sentence');
+
+    // Unexpected server close (1011 / 1006) notifies HUD instead of silently dying
+    fake.ws.onclose?.({ code: 1011, reason: 'Audio timeout' });
+    expect(events.some((e) => e.kind === 'error' && e.code === 'CONNECTION_ERROR')).toBe(true);
+
+    adapter.close();
+  });
+
+  it('passes configured endpointingMs cleanly into Deepgram WebSocket query params', async () => {
+    const fake = createFakeWs();
+    let capturedUrl = '';
+    const adapter = createDeepgramLiveAdapter({
+      apiKey: 'dg-secret',
+      sourceLang: 'en',
+      targetLang: 'vi',
+      endpointingMs: 560,
+      translator: { translateBatch: vi.fn(async (items) => [...items]) },
+      wsFactory: (url) => {
+        capturedUrl = url;
+        queueMicrotask(() => fake.emitOpen());
+        return fake.ws;
+      },
+    });
+    await adapter.connect({ onEvent: vi.fn() });
+    expect(capturedUrl).toContain('endpointing=560');
+    adapter.close();
+  });
 });

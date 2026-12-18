@@ -224,7 +224,11 @@ export function createIndexedDbTranslationCache(
   options?: IndexedDbTranslationCacheOptions,
 ): TranslationCache {
   const dbName = options?.dbName?.trim() || DEFAULT_DB_NAME;
-  const maxEntries = Math.max(1, Math.floor(options?.maxEntries ?? DEFAULT_MAX_ENTRIES));
+  const rawMax = options?.maxEntries;
+  const maxEntries =
+    typeof rawMax === 'number' && Number.isFinite(rawMax)
+      ? Math.max(1, Math.floor(rawMax))
+      : DEFAULT_MAX_ENTRIES;
   const l1 = createLruStore(Math.min(L1_MAX_ENTRIES, maxEntries));
   const fallback = createLruStore(maxEntries);
 
@@ -233,6 +237,7 @@ export function createIndexedDbTranslationCache(
   let degraded = false;
   let warned = false;
   let lastTimestamp = 0;
+  let clearGeneration = 0;
 
   function nextUpdatedAt(): number {
     const now = Date.now();
@@ -361,7 +366,11 @@ export function createIndexedDbTranslationCache(
         return out;
       }
 
+      const readGen = clearGeneration;
       const database = await openDb();
+      if (readGen !== clearGeneration) {
+        return new Map();
+      }
       if (!database) {
         for (const key of missedSet) {
           const val = fallback.get(key);
@@ -410,6 +419,10 @@ export function createIndexedDbTranslationCache(
         }
       });
 
+      if (readGen !== clearGeneration) {
+        return new Map();
+      }
+
       for (const [key, val] of l2Hits) {
         l1.set(key, val);
         out.set(key, val);
@@ -442,11 +455,15 @@ export function createIndexedDbTranslationCache(
         return;
       }
 
+      const writeGen = clearGeneration;
       for (const entry of valid) {
         l1.set(entry.key, entry.value);
       }
 
       const database = await openDb();
+      if (writeGen !== clearGeneration) {
+        return;
+      }
       if (!database) {
         for (const entry of valid) {
           fallback.set(entry.key, entry.value);
@@ -516,6 +533,9 @@ export function createIndexedDbTranslationCache(
         }
       });
 
+      if (writeGen !== clearGeneration) {
+        return;
+      }
       if (evictedKeys === null) {
         for (const entry of valid) {
           fallback.set(entry.key, entry.value);
@@ -529,6 +549,7 @@ export function createIndexedDbTranslationCache(
     },
 
     async clear(): Promise<void> {
+      clearGeneration += 1;
       l1.clear();
       fallback.clear();
       if (degraded) {

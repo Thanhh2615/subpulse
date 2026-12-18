@@ -1,7 +1,16 @@
-import { loadSettings, sanitizeSettings, saveSettings } from '../shared/settings';
+import { reloadExtensionSafely } from '../shared/runtime-actions';
+import {
+  SETTINGS_STORAGE_KEY,
+  coerceMultilineText,
+  loadSettings,
+  sanitizeSettings,
+  saveSettings,
+} from '../shared/settings';
+import { formatShortcutParts } from '../shared/shortcuts';
 import { applyUiThemeMode } from '../shared/theme';
 import type {
   RuntimeMessage,
+  SetHudVisibilityResponse,
   SubPulseSettings,
   TabStatusResponse,
   UiTheme,
@@ -22,6 +31,19 @@ function isTabStatus(value: unknown): value is TabStatusResponse {
   );
 }
 
+function isSetHudVisibilityResponse(
+  value: unknown,
+): value is SetHudVisibilityResponse {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'ok' in value &&
+    typeof value.ok === 'boolean' &&
+    'hudVisible' in value &&
+    typeof value.hudVisible === 'boolean'
+  );
+}
+
 function resolveStatusTone(mode: string): 'ok' | 'accent' | 'warn' | 'neutral' {
   if (mode === 'LIVE' || mode === 'LOCAL') {
     return 'ok';
@@ -37,8 +59,16 @@ function resolveStatusTone(mode: string): 'ok' | 'accent' | 'warn' | 'neutral' {
 
 function updateThemeIcons(resolved: 'dark' | 'light'): void {
   const isDark = resolved === 'dark';
-  document.getElementById('theme-icon-sun')?.classList.toggle('hidden', !isDark);
-  document.getElementById('theme-icon-moon')?.classList.toggle('hidden', isDark);
+  const sunEl = document.getElementById('theme-icon-sun');
+  const moonEl = document.getElementById('theme-icon-moon');
+  if (sunEl) {
+    sunEl.classList.toggle('hidden', !isDark);
+    sunEl.toggleAttribute('hidden', !isDark);
+  }
+  if (moonEl) {
+    moonEl.classList.toggle('hidden', isDark);
+    moonEl.toggleAttribute('hidden', isDark);
+  }
 }
 
 function getActiveModelName(settings: SubPulseSettings): string {
@@ -108,7 +138,72 @@ function renderStatus(
   }
 }
 
-function renderSettings(settings: SubPulseSettings): void {
+function renderFooterShortcuts(settings: SubPulseSettings): void {
+  const host = byId('popup-shortcut-note', HTMLSpanElement);
+  if (!host) {
+    return;
+  }
+  host.textContent = '';
+  const candidates: Array<{ combo: string; label: string }> = [
+    { combo: settings.shortcuts.toggleTranslation, label: 'Dịch' },
+    { combo: settings.shortcuts.toggleBilingual, label: 'Song ngữ' },
+    { combo: settings.shortcuts.toggleHud, label: 'HUD' },
+  ].filter((item) => formatShortcutParts(item.combo).length > 0);
+
+  const visible = candidates.slice(0, 2);
+  if (visible.length === 0) {
+    const note = document.createElement('span');
+    note.textContent = 'Phím tắt chưa gán';
+    host.appendChild(note);
+    return;
+  }
+
+  visible.forEach((item, idx) => {
+    if (idx > 0) {
+      const sep = document.createElement('span');
+      sep.className = 'sep';
+      sep.textContent = '·';
+      host.appendChild(sep);
+    }
+    for (const part of formatShortcutParts(item.combo)) {
+      const kbd = document.createElement('kbd');
+      kbd.className = 'kbd-keycap';
+      kbd.textContent = part;
+      host.appendChild(kbd);
+    }
+    const lbl = document.createElement('span');
+    lbl.textContent = item.label;
+    host.appendChild(lbl);
+  });
+}
+
+function renderQuickPromptState(settings: SubPulseSettings, syncTextarea = false): void {
+  const toggleBtn = byId('quick-prompt-toggle-btn', HTMLButtonElement);
+  const textarea = byId('quick-custom-prompt', HTMLTextAreaElement);
+  const countEl = byId('quick-prompt-count', HTMLSpanElement);
+  const hintEl = byId('quick-prompt-engine-hint', HTMLParagraphElement);
+  const hasPrompt = settings.customSystemPrompt.trim().length > 0;
+
+  if (toggleBtn) {
+    toggleBtn.setAttribute('data-has-prompt', String(hasPrompt));
+  }
+  if (textarea && syncTextarea) {
+    textarea.value = settings.customSystemPrompt;
+  }
+  if (countEl && textarea) {
+    const cleanLen = coerceMultilineText(textarea.value, '', 1200).length;
+    countEl.textContent = `${cleanLen} / 1200`;
+  }
+  if (hintEl) {
+    const promptInactive =
+      settings.textTranslator === 'google-free' &&
+      settings.audioProvider !== 'gemini-live' &&
+      settings.audioProvider !== 'gemini-audio-vad';
+    hintEl.hidden = !promptInactive;
+  }
+}
+
+function renderSettings(settings: SubPulseSettings, syncQuickPrompt = false): void {
   const resolved = applyUiThemeMode(settings.uiTheme);
   updateThemeIcons(resolved);
 
@@ -131,27 +226,48 @@ function renderSettings(settings: SubPulseSettings): void {
     btn.setAttribute('data-active', String(modeVal === settings.mode));
   });
 
-  byId('toggle-bilingual', HTMLButtonElement)?.setAttribute(
-    'data-active',
-    String(settings.bilingual),
-  );
-  byId('toggle-hud', HTMLButtonElement)?.setAttribute(
-    'data-active',
-    String(settings.hudVisible),
-  );
-  byId('toggle-lock', HTMLButtonElement)?.setAttribute(
-    'data-active',
-    String(settings.hudLocked),
-  );
-  byId('toggle-mute-output', HTMLButtonElement)?.setAttribute(
-    'data-active',
-    String(settings.muteTabAudio),
-  );
+  const biBtnEl = byId('toggle-bilingual', HTMLButtonElement);
+  if (biBtnEl) {
+    biBtnEl.setAttribute('data-active', String(settings.bilingual));
+    biBtnEl.setAttribute('aria-pressed', String(settings.bilingual));
+  }
+  const hudBtnEl = byId('toggle-hud', HTMLButtonElement);
+  if (hudBtnEl) {
+    hudBtnEl.setAttribute('data-active', String(settings.hudVisible));
+    hudBtnEl.setAttribute('aria-pressed', String(settings.hudVisible));
+    hudBtnEl.textContent = settings.hudVisible ? 'Đang hiện HUD' : 'Hiện HUD';
+  }
+  const lockBtnEl = byId('toggle-lock', HTMLButtonElement);
+  if (lockBtnEl) {
+    lockBtnEl.setAttribute('data-active', String(settings.hudLocked));
+    lockBtnEl.setAttribute('aria-pressed', String(settings.hudLocked));
+  }
+  const muteBtnEl = byId('toggle-mute-output', HTMLButtonElement);
+  if (muteBtnEl) {
+    muteBtnEl.setAttribute('data-active', String(settings.muteTabAudio));
+    muteBtnEl.setAttribute('aria-pressed', String(settings.muteTabAudio));
+  }
+  renderQuickPromptState(settings, syncQuickPrompt);
+  renderFooterShortcuts(settings);
 }
 
 function openOptionsSection(hash: string): void {
-  const url = chrome.runtime.getURL(`options.html${hash}`);
-  void chrome.tabs.create({ url });
+  const baseUrl = chrome.runtime.getURL('options.html');
+  const fullUrl = `${baseUrl}${hash}`;
+  if (typeof chrome.tabs?.query === 'function' && typeof chrome.tabs?.update === 'function') {
+    void chrome.tabs
+      .query({ url: `${baseUrl}*` })
+      .then((tabs) => {
+        const existing = tabs.find((tab) => typeof tab.id === 'number');
+        if (existing?.id !== undefined) {
+          return chrome.tabs.update(existing.id, { active: true, url: fullUrl });
+        }
+        return chrome.tabs.create({ url: fullUrl });
+      })
+      .catch(() => chrome.tabs.create({ url: fullUrl }));
+    return;
+  }
+  void chrome.tabs.create({ url: fullUrl });
 }
 
 async function init(): Promise<void> {
@@ -167,15 +283,25 @@ async function init(): Promise<void> {
   const providerEl = byId('audio-provider', HTMLSelectElement);
   const presetEl = byId('prompt-preset', HTMLSelectElement);
   const editPromptBtn = byId('edit-prompt-btn', HTMLButtonElement);
+  const quickPromptToggleBtn = byId('quick-prompt-toggle-btn', HTMLButtonElement);
+  const quickPromptDrawer = byId('quick-prompt-drawer', HTMLDivElement);
+  const quickPromptTextarea = byId('quick-custom-prompt', HTMLTextAreaElement);
+  const quickPromptApplyBtn = byId('quick-prompt-apply-btn', HTMLButtonElement);
+  const quickPromptClearBtn = byId('quick-prompt-clear-btn', HTMLButtonElement);
+  const quickPromptStatus = byId('quick-prompt-status', HTMLSpanElement);
   const biBtn = byId('toggle-bilingual', HTMLButtonElement);
   const hudBtn = byId('toggle-hud', HTMLButtonElement);
   const lockBtn = byId('toggle-lock', HTMLButtonElement);
   const muteOutputBtn = byId('toggle-mute-output', HTMLButtonElement);
   const optionsBtn = byId('open-options', HTMLButtonElement);
   const optionsIconBtn = byId('open-options-icon', HTMLButtonElement);
+  const reloadExtBtn = byId('reload-extension-btn', HTMLButtonElement);
   const changeModelBtn = byId('change-model-btn', HTMLButtonElement);
 
-  renderSettings(settings);
+  renderSettings(settings, true);
+
+  let captureActionPending = false;
+  let followUpRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
   const refreshStatus = async (): Promise<TabStatusResponse | null> => {
     if (tabId === null) {
@@ -190,6 +316,21 @@ async function init(): Promise<void> {
     return parsed;
   };
 
+  const scheduleStatusRefreshAfterSwitch = (): void => {
+    if (followUpRefreshTimer) {
+      clearTimeout(followUpRefreshTimer);
+    }
+    followUpRefreshTimer = setTimeout(() => {
+      followUpRefreshTimer = null;
+      if (captureActionPending) {
+        return;
+      }
+      void refreshStatus().then((st) => {
+        currentStatus = st;
+      });
+    }, 350);
+  };
+
   let currentStatus = await refreshStatus();
 
   themeBtn?.addEventListener('click', () => {
@@ -202,22 +343,35 @@ async function init(): Promise<void> {
     });
   });
 
+  reloadExtBtn?.addEventListener('click', () => {
+    reloadExtBtn.disabled = true;
+    void reloadExtensionSafely();
+  });
+
   captureBtn?.addEventListener('click', () => {
-    if (tabId === null) {
+    if (tabId === null || captureActionPending) {
       return;
     }
+    captureActionPending = true;
+    captureBtn.disabled = true;
     const capturing = Boolean(currentStatus?.capturing);
+    captureBtn.textContent = capturing ? 'Đang dừng...' : 'Đang kết nối...';
     const msg: RuntimeMessage = capturing
       ? { type: 'STOP_TAB_CAPTURE', tabId }
       : { type: 'START_TAB_CAPTURE', tabId };
 
     void (async () => {
-      if (!capturing && !settings.enabled) {
-        settings = await saveSettings({ enabled: true });
+      try {
+        if (!capturing && !settings.enabled) {
+          settings = await saveSettings({ enabled: true });
+        }
+        const resp: unknown = await chrome.runtime.sendMessage(msg).catch(() => null);
+        currentStatus = isTabStatus(resp) ? resp : await refreshStatus();
+        renderStatus(currentStatus, captureBtn, statusPill, errorBanner);
+      } finally {
+        captureActionPending = false;
+        captureBtn.disabled = false;
       }
-      const resp: unknown = await chrome.runtime.sendMessage(msg).catch(() => null);
-      currentStatus = isTabStatus(resp) ? resp : null;
-      renderStatus(currentStatus, captureBtn, statusPill, errorBanner);
     })();
   });
 
@@ -231,6 +385,7 @@ async function init(): Promise<void> {
       void saveSettings({ mode: sanitized.mode }).then((saved) => {
         settings = saved;
         renderSettings(settings);
+        scheduleStatusRefreshAfterSwitch();
       });
     });
   });
@@ -238,12 +393,14 @@ async function init(): Promise<void> {
   sourceEl?.addEventListener('change', () => {
     void saveSettings({ sourceLang: sourceEl.value }).then((saved) => {
       settings = saved;
+      scheduleStatusRefreshAfterSwitch();
     });
   });
 
   targetEl?.addEventListener('change', () => {
     void saveSettings({ targetLang: targetEl.value }).then((saved) => {
       settings = saved;
+      scheduleStatusRefreshAfterSwitch();
     });
   });
 
@@ -255,6 +412,7 @@ async function init(): Promise<void> {
     void saveSettings({ audioProvider: provider }).then((saved) => {
       settings = saved;
       renderSettings(settings);
+      scheduleStatusRefreshAfterSwitch();
     });
   });
 
@@ -266,6 +424,7 @@ async function init(): Promise<void> {
     void saveSettings({ promptPreset }).then((saved) => {
       settings = saved;
       renderSettings(settings);
+      scheduleStatusRefreshAfterSwitch();
     });
   });
 
@@ -276,11 +435,58 @@ async function init(): Promise<void> {
     });
   });
 
+  let transientUiError: string | null = null;
+
+  const renderPopupError = (statusError: string | null): void => {
+    if (!errorBanner) {
+      return;
+    }
+    const text = transientUiError ?? statusError;
+    if (text) {
+      errorBanner.hidden = false;
+      errorBanner.textContent = text;
+    } else {
+      errorBanner.hidden = true;
+      errorBanner.textContent = '';
+    }
+  };
+
   hudBtn?.addEventListener('click', () => {
-    void saveSettings({ hudVisible: !settings.hudVisible }).then((saved) => {
-      settings = saved;
-      renderSettings(settings);
-    });
+    const nextVisible = !settings.hudVisible;
+    transientUiError = null;
+    if (tabId === null) {
+      void saveSettings({ hudVisible: nextVisible }).then((saved) => {
+        settings = saved;
+        renderSettings(settings);
+      });
+      return;
+    }
+    void chrome.runtime
+      .sendMessage({
+        type: 'SET_HUD_VISIBILITY',
+        tabId,
+        visible: nextVisible,
+        reveal: nextVisible,
+      } satisfies RuntimeMessage)
+      .then((resp: unknown) => {
+        if (isSetHudVisibilityResponse(resp)) {
+          settings = { ...settings, hudVisible: resp.hudVisible };
+          renderSettings(settings);
+          transientUiError = !resp.ok && resp.error ? resp.error : null;
+          renderPopupError(currentStatus?.lastError ?? null);
+          return;
+        }
+        return saveSettings({ hudVisible: nextVisible }).then((saved) => {
+          settings = saved;
+          renderSettings(settings);
+        });
+      })
+      .catch(() => {
+        void saveSettings({ hudVisible: nextVisible }).then((saved) => {
+          settings = saved;
+          renderSettings(settings);
+        });
+      });
   });
 
   lockBtn?.addEventListener('click', () => {
@@ -297,6 +503,62 @@ async function init(): Promise<void> {
     });
   });
 
+  let quickStatusTimer: ReturnType<typeof setTimeout> | null = null;
+  const flashQuickPromptStatus = (text: string): void => {
+    if (!quickPromptStatus) {
+      return;
+    }
+    if (quickStatusTimer !== null) {
+      clearTimeout(quickStatusTimer);
+    }
+    quickPromptStatus.hidden = false;
+    quickPromptStatus.textContent = text;
+    quickStatusTimer = setTimeout(() => {
+      quickStatusTimer = null;
+      quickPromptStatus.hidden = true;
+      quickPromptStatus.textContent = '';
+    }, 1800);
+  };
+
+  quickPromptToggleBtn?.addEventListener('click', () => {
+    if (!quickPromptDrawer) {
+      return;
+    }
+    const willOpen = quickPromptDrawer.hidden;
+    quickPromptDrawer.hidden = !willOpen;
+    quickPromptToggleBtn.setAttribute('aria-expanded', String(willOpen));
+    if (willOpen) {
+      renderQuickPromptState(settings, true);
+      quickPromptTextarea?.focus();
+    }
+  });
+
+  quickPromptTextarea?.addEventListener('input', () => {
+    renderQuickPromptState(settings, false);
+  });
+
+  quickPromptApplyBtn?.addEventListener('click', () => {
+    const cleaned = coerceMultilineText(quickPromptTextarea?.value ?? '', '', 1200);
+    void saveSettings({ customSystemPrompt: cleaned }).then((saved) => {
+      settings = saved;
+      renderSettings(settings, true);
+      flashQuickPromptStatus('Đã áp dụng');
+      scheduleStatusRefreshAfterSwitch();
+    });
+  });
+
+  quickPromptClearBtn?.addEventListener('click', () => {
+    if (quickPromptTextarea) {
+      quickPromptTextarea.value = '';
+    }
+    void saveSettings({ customSystemPrompt: '' }).then((saved) => {
+      settings = saved;
+      renderSettings(settings, true);
+      flashQuickPromptStatus('Đã xóa');
+      scheduleStatusRefreshAfterSwitch();
+    });
+  });
+
   optionsBtn?.addEventListener('click', () => {
     void chrome.runtime.openOptionsPage();
   });
@@ -310,11 +572,50 @@ async function init(): Promise<void> {
     openOptionsSection('#context');
   });
 
-  setInterval(() => {
-    void refreshStatus().then((st) => {
-      currentStatus = st;
-    });
+  const onStorageChanged = (
+    changes: Record<string, chrome.storage.StorageChange>,
+    areaName: string,
+  ): void => {
+    if (areaName !== 'local' || !(SETTINGS_STORAGE_KEY in changes)) {
+      return;
+    }
+    const nextRaw = changes[SETTINGS_STORAGE_KEY]?.newValue;
+    if (!nextRaw) {
+      return;
+    }
+    settings = sanitizeSettings(nextRaw);
+    const drawerOpen = Boolean(quickPromptDrawer && !quickPromptDrawer.hidden);
+    renderSettings(settings, !drawerOpen);
+  };
+  chrome.storage?.onChanged?.addListener?.(onStorageChanged);
+
+  const statusTimer = setInterval(() => {
+    if (!captureActionPending) {
+      void refreshStatus().then((st) => {
+        currentStatus = st;
+        if (transientUiError) {
+          renderPopupError(st?.lastError ?? null);
+        }
+      });
+    }
   }, 1500);
+
+  window.addEventListener(
+    'unload',
+    () => {
+      clearInterval(statusTimer);
+      chrome.storage?.onChanged?.removeListener?.(onStorageChanged);
+      if (quickStatusTimer !== null) {
+        clearTimeout(quickStatusTimer);
+        quickStatusTimer = null;
+      }
+      if (followUpRefreshTimer) {
+        clearTimeout(followUpRefreshTimer);
+        followUpRefreshTimer = null;
+      }
+    },
+    { once: true },
+  );
 }
 
 void init();

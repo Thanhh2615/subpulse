@@ -646,6 +646,25 @@ export function createOpenAICompatibleTranslator(config: {
   };
 }
 
+function isLoopbackBaseUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+  } catch {
+    return false;
+  }
+}
+
+function isGroqBaseUrl(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host === 'api.groq.com' || host.endsWith('.groq.com');
+  } catch {
+    return false;
+  }
+}
+
 export function createTextTranslator(
   settings: SubPulseSettings,
   deps: {
@@ -668,17 +687,22 @@ export function createTextTranslator(
         });
       }
       return createGoogleFreeTranslator(deps);
-    case 'openai-compatible':
-      if (settings.keys.openaiCompatibleApiKey || settings.keys.groqApiKey) {
+    case 'openai-compatible': {
+      const baseUrl = settings.keys.openaiCompatibleBaseUrl.trim();
+      const compatKey =
+        settings.keys.openaiCompatibleApiKey ||
+        (isGroqBaseUrl(baseUrl) ? settings.keys.groqApiKey : '');
+      if (baseUrl && (compatKey || isLoopbackBaseUrl(baseUrl))) {
         return createOpenAICompatibleTranslator({
-          baseUrl: settings.keys.openaiCompatibleBaseUrl,
-          apiKey: settings.keys.openaiCompatibleApiKey || settings.keys.groqApiKey,
+          baseUrl,
+          apiKey: compatKey,
           model: settings.keys.openaiCompatibleModel,
           translationContext,
           fetchImpl: deps.fetchImpl,
         });
       }
       return createGoogleFreeTranslator(deps);
+    }
     case 'google-free':
       return createGoogleFreeTranslator(deps);
   }

@@ -12,9 +12,10 @@ export const HUD_SHADOW_STYLES = `
 .sp-root {
   --sp-font: 22px;
   --sp-opacity: 0.78;
+  --sp-pos-x: 50%;
   --sp-pos-y: 84%;
   position: fixed;
-  inset: 0;
+  inset: 12px;
   pointer-events: none;
   user-select: none;
 }
@@ -24,16 +25,27 @@ export const HUD_SHADOW_STYLES = `
 }
 
 .sp-stage {
-  position: fixed;
-  left: 50%;
-  top: clamp(18%, var(--sp-pos-y), 95%);
-  transform: translate(-50%, -100%);
-  width: min(84ch, 92vw);
+  --sp-drag-dx: 0px;
+  --sp-drag-dy: 0px;
+  position: absolute;
+  left: var(--sp-pos-x);
+  top: var(--sp-pos-y);
+  transform: translate3d(
+    calc(-1 * var(--sp-pos-x) + var(--sp-drag-dx)),
+    calc(-1 * var(--sp-pos-y) + var(--sp-drag-dy)),
+    0
+  );
+  width: max-content;
+  max-width: min(84ch, calc(100vw - 24px));
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 8px;
   pointer-events: none;
+}
+
+.sp-stage[data-dragging="true"] {
+  will-change: transform;
 }
 
 .sp-sub-band {
@@ -69,8 +81,8 @@ export const HUD_SHADOW_STYLES = `
 }
 
 .sp-sub-band[data-backdrop="solid"] {
-  background: rgba(6, 7, 10, 0.95);
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(6, 7, 10, var(--sp-opacity));
+  border: 1.5px solid rgba(255, 255, 255, 0.24);
   padding: 8px 16px;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.58);
 }
@@ -102,6 +114,7 @@ export const HUD_SHADOW_STYLES = `
 
 .sp-capsule {
   pointer-events: auto;
+  touch-action: none;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -122,12 +135,21 @@ export const HUD_SHADOW_STYLES = `
   pointer-events: none;
 }
 
+.sp-capsule[data-dragging="true"] {
+  cursor: grabbing;
+}
+
 .sp-drag-grip {
-  cursor: ns-resize;
-  padding: 2px 5px;
+  cursor: grab;
+  padding: 2px 6px;
   color: #838a9e;
   font-weight: 600;
   letter-spacing: 1px;
+  touch-action: none;
+}
+
+.sp-drag-grip:active:not([data-locked="true"]) {
+  cursor: grabbing;
 }
 
 .sp-drag-grip[data-locked="true"] {
@@ -212,6 +234,22 @@ export const HUD_SHADOW_STYLES = `
 
 .sp-toast[data-visible="true"] {
   display: inline-flex;
+}
+
+.sp-stage[data-toast-side="bottom"] .sp-toast {
+  bottom: auto;
+  top: calc(100% + 8px);
+}
+
+.sp-stage[data-toast-align="left"] .sp-toast {
+  left: 0;
+  transform: none;
+}
+
+.sp-stage[data-toast-align="right"] .sp-toast {
+  left: auto;
+  right: 0;
+  transform: none;
 }
 
 .sp-rail {

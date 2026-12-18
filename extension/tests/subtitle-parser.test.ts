@@ -367,4 +367,16 @@ describe('detectSubtitleFormat and parseHlsSubtitlePlaylist', () => {
     expect(capped[0]).toBe('https://cdn.example/hls/seg_0.vtt');
     expect(capped[399]).toBe('https://cdn.example/hls/seg_399.vtt');
   });
+
+  it('safely ignores out-of-range numeric HTML entities and respects attribute word boundaries in srv3 XML', () => {
+    const vttWithBadEntity = 'WEBVTT\n\n00:01.000 --> 00:03.000\nSafe &#9999999; &#x110000; text';
+    expect(() => parseSubtitles(vttWithBadEntity, 'vtt')).not.toThrow();
+    expect(parseSubtitles(vttWithBadEntity, 'vtt')[0]?.text).toContain('Safe');
+
+    const srv3 = '<timedtext format="3"><body><p id="12" t="1240" d="3500">Hello world</p></body></timedtext>';
+    const cues = parseSubtitles(srv3, 'ttml');
+    expect(cues).toEqual([
+      { startSec: 1.24, endSec: 4.74, text: 'Hello world' },
+    ]);
+  });
 });

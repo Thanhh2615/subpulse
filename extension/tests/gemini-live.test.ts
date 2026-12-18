@@ -1353,4 +1353,47 @@ describe('createGeminiLiveAdapter', () => {
     expect(countAudioStreamEnd(sockMax.sent)).toBe(1);
     adapterMax.close();
   });
+
+  it('auto-reconnects on unexpected server code 1000 close and prevents dual sockets when server closes right after goAway', async () => {
+    vi.useFakeTimers();
+    const sockets = [createFakeWs(), createFakeWs(), createFakeWs()];
+    let created = 0;
+    const events: ProviderEvent[] = [];
+
+    const adapter = createGeminiLiveAdapter({
+      apiKey: 'gm-live-key',
+      model: 'gemini-2.5-flash-native-audio-preview-12-2025',
+      sourceLang: 'en',
+      targetLang: 'vi',
+      goAwayReconnectDelayMs: 50,
+      wsFactory: () => {
+        const s = sockets[created] ?? createFakeWs();
+        created += 1;
+        queueMicrotask(() => {
+          s.emitOpen();
+          s.emitMessage(JSON.stringify({ setupComplete: {} }));
+        });
+        return s.ws;
+      },
+    });
+
+    const p = adapter.connect({ onEvent: (e) => events.push(e) });
+    await vi.advanceTimersByTimeAsync(10);
+    await p;
+    expect(created).toBe(1);
+
+    // Server sends goAway, then closes unexpectedly 10ms later -> must create ONLY 1 replacement socket, not 2!
+    sockets[0]!.emitMessage(JSON.stringify({ goAway: { timeLeft: '5s' } }));
+    await vi.advanceTimersByTimeAsync(10);
+    sockets[0]!.ws.onclose?.({ code: 1006, reason: 'closed after goAway' });
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(created).toBe(2);
+
+    // Unexpected server close with code 1000 (e.g. session timeout without goAway) must trigger reconnect instead of silent death
+    sockets[1]!.ws.onclose?.({ code: 1000, reason: 'Session time limit reached' });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(created).toBe(3);
+
+    adapter.close();
+  });
 });

@@ -21,6 +21,7 @@ describe('sanitizeSettings', () => {
       localPort: '999999',
       vadMaxSegmentMs: 'abc',
       hudOpacity: '0.1',
+      hudPosXPercent: '140',
       hudPosYPercent: '120',
       lookaheadSeconds: '5',
       backpressureMax: '9',
@@ -39,7 +40,11 @@ describe('sanitizeSettings', () => {
     expect(result.localPort).toBe(65535);
     expect(result.vadMaxSegmentMs).toBe(DEFAULT_SETTINGS.vadMaxSegmentMs);
     expect(result.hudOpacity).toBe(0.2);
-    expect(result.hudPosYPercent).toBe(92);
+    expect(result.hudPosXPercent).toBe(100);
+    expect(result.hudPosYPercent).toBe(100);
+    expect(sanitizeSettings({ hudPosXPercent: '-5', hudPosYPercent: '-10' }).hudPosXPercent).toBe(0);
+    expect(sanitizeSettings({ hudPosXPercent: '-5', hudPosYPercent: '-10' }).hudPosYPercent).toBe(0);
+    expect(DEFAULT_SETTINGS.hudPosXPercent).toBe(50);
     expect(result.lookaheadSeconds).toBe(10);
     expect(result.backpressureMax).toBe(4);
     expect(result.hudAutoFadeMs).toBe(800);

@@ -7,7 +7,7 @@ function clampFontSize(fontSizePx: number): number {
   if (!Number.isFinite(fontSizePx)) {
     return 22;
   }
-  return Math.min(36, Math.max(14, fontSizePx));
+  return Math.min(42, Math.max(14, fontSizePx));
 }
 
 function normalizeInlineText(text: string): string {

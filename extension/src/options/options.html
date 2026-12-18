@@ -31,13 +31,19 @@
         </div>
 
         <div class="actionrow">
-          <button id="save-btn" type="button" class="btn btn-primary">
+          <button
+            id="save-btn"
+            type="button"
+            class="btn save-btn"
+            data-dirty="false"
+            disabled
+          >
             <svg class="icon sm" viewBox="0 0 24 24" aria-hidden="true">
               <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
               <path d="M17 21v-8H7v8" />
               <path d="M7 3v5h8" />
             </svg>
-            <span class="navlabel">Lưu cài đặt</span>
+            <span id="save-btn-label" class="navlabel">Lưu cài đặt</span>
           </button>
           <button
             id="test-conn-sidebar-btn"
@@ -56,8 +62,9 @@
         <nav class="sidenav" aria-label="Danh mục cấu hình">
           <button type="button" class="navitem active" data-section="engines">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83" />
-              <circle cx="12" cy="12" r="3" />
+              <rect x="4" y="4" width="16" height="16" rx="2" />
+              <rect x="9" y="9" width="6" height="6" />
+              <path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3" />
             </svg>
             <span class="navlabel">Engine &amp; Model</span>
           </button>
@@ -125,40 +132,67 @@
               <span class="theme-label">Tối</span>
             </button>
           </div>
+          <button
+            id="reload-extension-btn"
+            type="button"
+            class="btn sm reload-ext-btn"
+            title="Tải lại extension"
+            aria-label="Tải lại extension"
+          >
+            <svg class="icon sm" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />
+              <path d="M21 3v5h-5" />
+            </svg>
+            <span class="navlabel">Tải lại extension</span>
+          </button>
           <div class="foot-status mono">chrome.storage.local · Cục bộ</div>
         </div>
       </aside>
 
       <main class="main">
         <header class="pagehead">
-          <div class="pagetitle-wrap">
-            <h1 id="page-title">Engine &amp; Model</h1>
-            <span id="page-sub" class="pagesub">Kết nối API và tải danh sách model tự động</span>
-          </div>
-          <div class="pagehead-right">
-            <span id="active-provider-pill" class="status-tag accent">gemini-live</span>
-            <span class="save-status-wrap">
-              <span id="save-status-bar" class="status-bar" data-tone="accent" aria-hidden="true"></span>
-              <span id="save-status" class="save-badge">Sẵn sàng</span>
-            </span>
+          <div class="pagehead-inner">
+            <div class="pagetitle-wrap">
+              <h1 id="page-title">Engine &amp; Model</h1>
+              <span id="page-sub" class="pagesub">Kết nối API và tải danh sách model tự động</span>
+            </div>
+            <div class="pagehead-right">
+              <span id="active-provider-pill" class="status-tag accent">gemini-live</span>
+              <span class="save-status-wrap">
+                <span id="save-status-bar" class="status-bar" data-tone="neutral" aria-hidden="true"></span>
+                <span id="save-status" class="save-badge">Sẵn sàng</span>
+              </span>
+            </div>
           </div>
         </header>
 
         <div class="sheet-body editorial-canvas">
           <!-- Panel 1: Engines & Fetch Models -->
           <section class="panel-view active" data-panel="engines">
-            <div class="section-block panel-surface">
-              <div class="section-head">
-                <h2>Đường ống mặc định</h2>
-                <span class="section-note">Chọn engine thu âm thanh sống và bộ dịch văn bản phụ đề mềm</span>
+            <div class="pipeline-panel panel-surface">
+              <div class="pipeline-panel-head">
+                <div class="pipeline-head-copy">
+                  <div class="title-with-bar">
+                    <span class="status-bar" data-tone="accent" aria-hidden="true"></span>
+                    <h2>Đường ống mặc định</h2>
+                  </div>
+                  <p class="section-note">Chọn quy chuẩn thu âm thanh live và bộ dịch văn bản phụ đề mềm cho toàn bộ extension</p>
+                </div>
+                <div class="pipeline-head-actions">
+                  <div id="pipeline-readiness" class="pipeline-readiness" data-ready="false">
+                    <span id="pipeline-readiness-bar" class="status-bar" data-tone="warn" aria-hidden="true"></span>
+                    <span id="pipeline-readiness-text">Cần điền khóa API</span>
+                  </div>
+                  <button id="test-conn-btn" type="button" class="btn sm">
+                    Kiểm tra kết nối
+                  </button>
+                </div>
               </div>
 
-              <div class="setting-row">
-                <div class="row-info">
+              <div class="pipeline-controls">
+                <div class="pipeline-field">
                   <label class="row-label" for="audio-provider">Engine âm thanh live</label>
                   <p class="row-desc">Dùng khi xem video hoặc livestream chưa có sẵn phụ đề mềm</p>
-                </div>
-                <div class="row-control">
                   <select id="audio-provider" class="select">
                     <option value="gemini-live">Gemini Live (1-Hop ~450ms)</option>
                     <option value="gemini-audio-vad">Gemini Flash Audio VAD (1-Hop ổn định mọi web)</option>
@@ -168,14 +202,10 @@
                     <option value="local-companion">Local Whisper Companion (127.0.0.1)</option>
                   </select>
                 </div>
-              </div>
 
-              <div class="setting-row">
-                <div class="row-info">
+                <div class="pipeline-field">
                   <label class="row-label" for="text-translator">Bộ dịch văn bản (Track 0 &amp; STT)</label>
-                  <p class="row-desc">Dịch đón đầu 30s phụ đề mềm hoặc dịch tiếp đầu ra STT</p>
-                </div>
-                <div class="row-control">
+                  <p class="row-desc">Dịch đón đầu phụ đề mềm hoặc dịch tiếp đầu ra STT</p>
                   <select id="text-translator" class="select">
                     <option value="google-free">Google Translate Nhanh (Không cần key)</option>
                     <option value="gemini-flash">Gemini Flash (Giữ ngữ cảnh thoại)</option>
@@ -183,379 +213,509 @@
                   </select>
                 </div>
               </div>
+
+              <div id="test-conn-result" class="pipeline-test-line" hidden></div>
             </div>
 
-            <div class="section-block panel-surface">
-              <div class="section-head">
-                <h2>Google Gemini (Live Audio &amp; Flash Text)</h2>
-                <button id="fetch-gemini-btn" type="button" class="btn sm">
-                  Tải model
-                </button>
-              </div>
-              <div id="fetch-gemini-status" class="inline-feedback" hidden></div>
-
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="key-gemini">Gemini API Key</label>
-                  <p class="row-desc">Lưu cục bộ, chỉ đọc trong Service Worker &amp; Offscreen</p>
-                </div>
-                <div class="row-control input-secret-wrap">
-                  <input id="key-gemini" class="input" type="password" placeholder="AIza..." autocomplete="off" />
-                  <button type="button" class="btn sm reveal-btn" data-reveal-for="key-gemini">Hiện</button>
-                </div>
-              </div>
-
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="gemini-live-select">Model Gemini Live Audio</label>
-                  <p class="row-desc">Tự lọc các model hỗ trợ BidiGenerateContent streaming</p>
-                </div>
-                <div class="row-control stack-sm">
-                  <select id="gemini-live-select" class="select"></select>
-                  <input id="gemini-live-custom" class="input" type="text" placeholder="Nhập model ID thủ công" hidden />
-                </div>
-              </div>
-
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="gemini-flash-select">Model Gemini Flash (Dịch văn bản)</label>
-                  <p class="row-desc">Dùng cho bộ dịch văn bản Gemini Flash và chế độ Gemini Flash Audio VAD</p>
-                </div>
-                <div class="row-control stack-sm">
-                  <select id="gemini-flash-select" class="select"></select>
-                  <input id="gemini-flash-custom" class="input" type="text" placeholder="Nhập model ID thủ công" hidden />
-                </div>
+            <div class="group-bar">
+              <div class="group-bar-copy">
+                <h3>Khóa API &amp; Model nhà cung cấp</h3>
+                <span class="group-bar-note">Chỉ cần điền khóa cho nhà cung cấp đang chọn ở Đường ống mặc định — khóa chỉ lưu cục bộ</span>
               </div>
             </div>
 
-            <div class="section-block panel-surface">
-              <div class="section-head">
-                <h2>Groq Whisper &amp; OpenAI Whisper</h2>
-                <div class="head-btn-group">
-                  <button id="fetch-groq-btn" type="button" class="btn sm">Tải model Groq</button>
-                  <button id="fetch-openai-btn" type="button" class="btn sm">Tải model OpenAI</button>
+            <div class="credential-grid">
+              <article class="credential-card" data-cred-vendor="gemini" data-in-use="false">
+                <div class="cred-head">
+                  <div class="cred-title-wrap">
+                    <div class="title-with-bar">
+                      <span class="status-bar cred-bar" data-cred-bar="gemini" data-tone="neutral" aria-hidden="true"></span>
+                      <h2>Google Gemini</h2>
+                    </div>
+                    <div class="cred-meta">
+                      <span class="cred-use-text" data-cred-use="gemini" hidden>Đang dùng</span>
+                      <span class="cred-status" data-cred-status="gemini" data-configured="false">Chưa điền</span>
+                    </div>
+                  </div>
+                  <div class="head-btn-group">
+                    <button id="test-gemini-btn" type="button" class="btn sm">Kiểm tra</button>
+                    <button id="fetch-gemini-btn" type="button" class="btn sm">Tải model</button>
+                  </div>
                 </div>
-              </div>
-              <div id="fetch-whisper-status" class="inline-feedback" hidden></div>
+                <p class="cred-sub">Live Audio &amp; Flash Text · Chỉ đọc trong Service Worker &amp; Offscreen</p>
+                <div id="fetch-gemini-status" class="inline-feedback" hidden></div>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="key-groq">Groq API Key</label>
-                  <p class="row-desc">Suy luận Whisper Turbo tốc độ cao</p>
-                </div>
-                <div class="row-control input-secret-wrap">
-                  <input id="key-groq" class="input" type="password" placeholder="gsk_..." autocomplete="off" />
-                  <button type="button" class="btn sm reveal-btn" data-reveal-for="key-groq">Hiện</button>
-                </div>
-              </div>
+                <div class="cred-fields">
+                  <div class="cred-field">
+                    <label class="cred-label" for="key-gemini">Gemini API Key</label>
+                    <div class="input-secret-wrap">
+                      <input id="key-gemini" class="input mono" type="password" placeholder="AIza..." autocomplete="off" />
+                      <button type="button" class="btn sm reveal-btn" data-reveal-for="key-gemini">Hiện</button>
+                    </div>
+                  </div>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="groq-whisper-select">Model Groq Whisper</label>
-                </div>
-                <div class="row-control stack-sm">
-                  <select id="groq-whisper-select" class="select"></select>
-                  <input id="groq-whisper-custom" class="input" type="text" placeholder="Nhập model ID thủ công" hidden />
-                </div>
-              </div>
+                  <div class="cred-field">
+                    <label class="cred-label" for="gemini-live-select">Model Gemini Live Audio</label>
+                    <div class="stack-sm">
+                      <select id="gemini-live-select" class="select"></select>
+                      <input id="gemini-live-custom" class="input" type="text" placeholder="Nhập model ID thủ công" hidden />
+                    </div>
+                  </div>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="key-openai">OpenAI API Key</label>
+                  <div class="cred-field">
+                    <label class="cred-label" for="gemini-flash-select">Model Gemini Flash (Dịch văn bản &amp; VAD)</label>
+                    <div class="stack-sm">
+                      <select id="gemini-flash-select" class="select"></select>
+                      <input id="gemini-flash-custom" class="input" type="text" placeholder="Nhập model ID thủ công" hidden />
+                    </div>
+                  </div>
                 </div>
-                <div class="row-control input-secret-wrap">
-                  <input id="key-openai" class="input" type="password" placeholder="sk-..." autocomplete="off" />
-                  <button type="button" class="btn sm reveal-btn" data-reveal-for="key-openai">Hiện</button>
-                </div>
-              </div>
+              </article>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="openai-whisper-select">Model OpenAI Whisper</label>
+              <article class="credential-card" data-cred-vendor="oai-compat" data-in-use="false">
+                <div class="cred-head">
+                  <div class="cred-title-wrap">
+                    <div class="title-with-bar">
+                      <span class="status-bar cred-bar" data-cred-bar="oai-compat" data-tone="neutral" aria-hidden="true"></span>
+                      <h2>OpenAI-Compatible / Ollama</h2>
+                    </div>
+                    <div class="cred-meta">
+                      <span class="cred-use-text" data-cred-use="oai-compat" hidden>Đang dùng</span>
+                      <span class="cred-status" data-cred-status="oai-compat" data-configured="false">Chưa điền</span>
+                    </div>
+                  </div>
+                  <div class="head-btn-group">
+                    <button id="test-oai-compat-btn" type="button" class="btn sm">Kiểm tra</button>
+                    <button id="fetch-oai-compat-btn" type="button" class="btn sm">Tải model</button>
+                  </div>
                 </div>
-                <div class="row-control stack-sm">
-                  <select id="openai-whisper-select" class="select"></select>
-                  <input id="openai-whisper-custom" class="input" type="text" placeholder="Nhập model ID thủ công" hidden />
-                </div>
-              </div>
+                <p class="cred-sub">Dùng cho bộ dịch văn bản OpenAI-Compatible (Groq, DeepSeek, OpenAI, vLLM hoặc Ollama)</p>
+                <div id="fetch-oai-compat-status" class="inline-feedback" hidden></div>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="key-deepgram">Deepgram API Key</label>
-                  <p class="row-desc">WebSocket streaming Nova-2 kèm ổn định Prefix</p>
-                </div>
-                <div class="row-control input-secret-wrap">
-                  <input id="key-deepgram" class="input" type="password" placeholder="dg_..." autocomplete="off" />
-                  <button type="button" class="btn sm reveal-btn" data-reveal-for="key-deepgram">Hiện</button>
-                </div>
-              </div>
-            </div>
+                <div class="cred-fields">
+                  <div class="cred-field">
+                    <label class="cred-label" for="key-oai-base">Base URL</label>
+                    <input id="key-oai-base" class="input mono" type="text" placeholder="https://api.groq.com/openai/v1" />
+                  </div>
 
-            <div class="section-block panel-surface">
-              <div class="section-head">
-                <h2>OpenAI-Compatible / Ollama</h2>
-                <button id="fetch-oai-compat-btn" type="button" class="btn sm">Tải model</button>
-              </div>
-              <div id="fetch-oai-compat-status" class="inline-feedback" hidden></div>
+                  <div class="cred-field">
+                    <label class="cred-label" for="key-oai-compat">API Key (tùy chọn với localhost)</label>
+                    <div class="input-secret-wrap">
+                      <input id="key-oai-compat" class="input mono" type="password" placeholder="gsk_ hoặc sk-..." autocomplete="off" />
+                      <button type="button" class="btn sm reveal-btn" data-reveal-for="key-oai-compat">Hiện</button>
+                    </div>
+                  </div>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="key-oai-base">Base URL</label>
-                  <p class="row-desc">Hỗ trợ Groq, OpenAI, vLLM hoặc Ollama localhost</p>
+                  <div class="cred-field">
+                    <label class="cred-label" for="oai-compat-select">Model dịch văn bản</label>
+                    <div class="stack-sm">
+                      <select id="oai-compat-select" class="select"></select>
+                      <input id="oai-compat-custom" class="input" type="text" placeholder="Nhập model ID thủ công" hidden />
+                    </div>
+                  </div>
                 </div>
-                <div class="row-control">
-                  <input id="key-oai-base" class="input" type="text" placeholder="https://api.groq.com/openai/v1" />
-                </div>
-              </div>
+              </article>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="key-oai-compat">API Key (tùy chọn với localhost)</label>
+              <article class="credential-card" data-cred-vendor="whisper" data-in-use="false">
+                <div class="cred-head">
+                  <div class="cred-title-wrap">
+                    <div class="title-with-bar">
+                      <span class="status-bar cred-bar" data-cred-bar="whisper" data-tone="neutral" aria-hidden="true"></span>
+                      <h2>Groq &amp; OpenAI Whisper</h2>
+                    </div>
+                    <div class="cred-meta">
+                      <span class="cred-use-text" data-cred-use="whisper" hidden>Đang dùng</span>
+                      <span class="cred-status" data-cred-status="groq" data-configured="false">Groq: Chưa điền</span>
+                      <span class="meta-sep" aria-hidden="true">·</span>
+                      <span class="cred-status" data-cred-status="openai" data-configured="false">OpenAI: Chưa điền</span>
+                    </div>
+                  </div>
                 </div>
-                <div class="row-control input-secret-wrap">
-                  <input id="key-oai-compat" class="input" type="password" placeholder="gsk_ hoặc sk-..." autocomplete="off" />
-                  <button type="button" class="btn sm reveal-btn" data-reveal-for="key-oai-compat">Hiện</button>
-                </div>
-              </div>
+                <p class="cred-sub">Suy luận Whisper Turbo tốc độ cao theo từng đoạn Micro-VAD</p>
+                <div id="fetch-whisper-status" class="inline-feedback" hidden></div>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="oai-compat-select">Model dịch văn bản</label>
-                </div>
-                <div class="row-control stack-sm">
-                  <select id="oai-compat-select" class="select"></select>
-                  <input id="oai-compat-custom" class="input" type="text" placeholder="Nhập model ID thủ công" hidden />
-                </div>
-              </div>
-            </div>
+                <div class="cred-fields">
+                  <div class="cred-subrow-head">
+                    <span class="cred-subrow-title">Groq Whisper</span>
+                    <div class="head-btn-group">
+                      <button id="test-groq-btn" type="button" class="btn sm">Kiểm tra</button>
+                      <button id="fetch-groq-btn" type="button" class="btn sm">Tải model</button>
+                    </div>
+                  </div>
+                  <div class="cred-field-pair">
+                    <div class="cred-field">
+                      <label class="cred-label" for="key-groq">Groq API Key</label>
+                      <div class="input-secret-wrap">
+                        <input id="key-groq" class="input mono" type="password" placeholder="gsk_..." autocomplete="off" />
+                        <button type="button" class="btn sm reveal-btn" data-reveal-for="key-groq">Hiện</button>
+                      </div>
+                    </div>
 
-            <div class="test-footer">
-              <button id="test-conn-btn" type="button" class="btn">
-                Kiểm tra kết nối Engine đang chọn
-              </button>
-              <span id="test-conn-result" class="test-result"></span>
+                    <div class="cred-field">
+                      <label class="cred-label" for="groq-whisper-select">Model Groq Whisper</label>
+                      <div class="stack-sm">
+                        <select id="groq-whisper-select" class="select"></select>
+                        <input id="groq-whisper-custom" class="input" type="text" placeholder="Nhập model ID thủ công" hidden />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="cred-subrow-head cred-field-sep">
+                    <span class="cred-subrow-title">OpenAI Whisper</span>
+                    <div class="head-btn-group">
+                      <button id="test-openai-btn" type="button" class="btn sm">Kiểm tra</button>
+                      <button id="fetch-openai-btn" type="button" class="btn sm">Tải model</button>
+                    </div>
+                  </div>
+                  <div class="cred-field-pair">
+                    <div class="cred-field">
+                      <label class="cred-label" for="key-openai">OpenAI API Key</label>
+                      <div class="input-secret-wrap">
+                        <input id="key-openai" class="input mono" type="password" placeholder="sk-..." autocomplete="off" />
+                        <button type="button" class="btn sm reveal-btn" data-reveal-for="key-openai">Hiện</button>
+                      </div>
+                    </div>
+
+                    <div class="cred-field">
+                      <label class="cred-label" for="openai-whisper-select">Model OpenAI Whisper</label>
+                      <div class="stack-sm">
+                        <select id="openai-whisper-select" class="select"></select>
+                        <input id="openai-whisper-custom" class="input" type="text" placeholder="Nhập model ID thủ công" hidden />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </article>
+
+              <article class="credential-card" data-cred-vendor="deepgram" data-in-use="false">
+                <div class="cred-head">
+                  <div class="cred-title-wrap">
+                    <div class="title-with-bar">
+                      <span class="status-bar cred-bar" data-cred-bar="deepgram" data-tone="neutral" aria-hidden="true"></span>
+                      <h2>Deepgram Nova Live</h2>
+                    </div>
+                    <div class="cred-meta">
+                      <span class="cred-use-text" data-cred-use="deepgram" hidden>Đang dùng</span>
+                      <span class="cred-status" data-cred-status="deepgram" data-configured="false">Chưa điền</span>
+                    </div>
+                  </div>
+                  <button id="test-deepgram-btn" type="button" class="btn sm">Kiểm tra</button>
+                </div>
+                <p class="cred-sub">WebSocket streaming Nova-2 độ trễ ~500ms · Chỉ cần điền khóa API, không cần chọn model</p>
+                <div id="test-deepgram-status" class="inline-feedback" hidden></div>
+
+                <div class="cred-fields">
+                  <div class="cred-field">
+                    <label class="cred-label" for="key-deepgram">Deepgram API Key</label>
+                    <div class="input-secret-wrap">
+                      <input id="key-deepgram" class="input mono" type="password" placeholder="dg_..." autocomplete="off" />
+                      <button type="button" class="btn sm reveal-btn" data-reveal-for="key-deepgram">Hiện</button>
+                    </div>
+                  </div>
+                  <p class="cred-note">Kết nối trực tiếp qua giao thức WebSocket chuẩn Nova-2 và dùng tham số ngắt khoảng lặng tại mục Tối ưu tốc độ.</p>
+                </div>
+              </article>
             </div>
           </section>
 
           <!-- Panel 2: Context, System Prompt & Glossary -->
           <section class="panel-view" data-panel="context">
-            <div class="section-block panel-surface">
-              <div class="section-head">
-                <h2>Phong cách &amp; System Prompt</h2>
-                <span class="section-note">Áp dụng cho OpenAI-Compatible (DeepSeek), Gemini Flash &amp; Live Audio</span>
-              </div>
-
-              <div id="prompt-engine-notice" class="inline-feedback" data-ok="false" hidden>
-                Đang dùng Google Translate Free (không hỗ trợ System Prompt). Chọn OpenAI-Compatible (DeepSeek) hoặc Gemini trong mục Engine &amp; Model để áp dụng.
-              </div>
-
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="prompt-preset">Preset phong cách dịch</label>
-                  <p id="prompt-preset-desc" class="row-desc">Khẩu ngữ tự nhiên, súc tích theo nhịp thoại phim và cảm xúc nhân vật.</p>
-                </div>
-                <div class="row-control">
-                  <select id="prompt-preset" class="select">
-                    <option value="cinema">Phim điện ảnh / Truyền hình</option>
-                    <option value="anime">Anime / Hoạt hình Nhật</option>
-                    <option value="historical">Cổ trang / Tiên hiệp / Kiếm hiệp</option>
-                    <option value="tech">Bài giảng / Công nghệ / Tài liệu</option>
-                    <option value="literal">Dịch sát nghĩa / Học ngoại ngữ</option>
-                    <option value="custom">Chỉ dùng System Prompt tùy chỉnh</option>
-                  </select>
-                </div>
-              </div>
-
-              <div class="setting-stack">
-                <div class="stack-head">
-                  <div class="row-info">
-                    <label class="row-label" for="custom-system-prompt">System Prompt tùy chỉnh</label>
-                    <p class="row-desc">Chỉ thị cố định ở phần System để tận dụng KV Prefix Cache không làm chậm dịch</p>
+            <div class="workbench-split split-context">
+              <div class="workbench-col">
+                <div class="section-block panel-surface">
+                  <div class="section-head">
+                    <div>
+                      <h2>Phong cách &amp; System Prompt</h2>
+                      <p class="section-note">Áp dụng cho OpenAI-Compatible (DeepSeek), Gemini Flash &amp; Live Audio</p>
+                    </div>
                   </div>
-                  <div class="stack-actions">
-                    <span id="prompt-char-count" class="status-tag">0 / 1200</span>
-                    <button id="insert-sample-prompt-btn" type="button" class="btn sm">Chèn mẫu gợi ý</button>
-                    <button id="clear-custom-prompt-btn" type="button" class="btn sm">Xóa</button>
+
+                  <div id="prompt-engine-notice" class="inline-feedback" data-ok="false" hidden>
+                    Đang dùng Google Translate Free (không hỗ trợ System Prompt). Chọn OpenAI-Compatible (DeepSeek) hoặc Gemini trong mục Engine &amp; Model để áp dụng.
                   </div>
-                </div>
-                <textarea
-                  id="custom-system-prompt"
-                  class="textarea"
-                  rows="4"
-                  maxlength="1200"
-                  placeholder="Ví dụ: Luôn xưng hô anh - em thân mật giữa hai nhân vật chính; giữ nguyên tên riêng tiếng Anh"
-                ></textarea>
-              </div>
-            </div>
 
-            <div class="section-block panel-surface">
-              <div class="section-head">
-                <h2>Bộ nhớ ngữ cảnh &amp; Bảng thuật ngữ</h2>
-                <span class="section-note">Giữ nhất quán xưng hô, tên riêng và bối cảnh video đang xem</span>
-              </div>
-
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="auto-page-context">Tự động đọc ngữ cảnh trang</label>
-                  <p class="row-desc">Lấy tiêu đề &amp; mô tả video (hỗ trợ cả iframe) trong thẻ bảo vệ chống tiêm lệnh</p>
-                </div>
-                <div class="row-control">
-                  <input id="auto-page-context" class="toggle-check" type="checkbox" />
-                </div>
-              </div>
-
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="context-window-size">Số câu ngữ cảnh song ngữ</label>
-                  <p class="row-desc">Gửi kèm cặp thoại Gốc → Việt ngay trước đó để giữ mạch xưng hô (0 – 8)</p>
-                </div>
-                <div class="row-control row-with-unit">
-                  <input id="context-window-size" class="input mono" type="number" min="0" max="8" step="1" />
-                  <span class="unit mono">câu</span>
-                </div>
-              </div>
-
-              <div class="setting-stack">
-                <div class="stack-head">
-                  <div class="row-info">
-                    <label class="row-label" for="glossary-text">Bảng thuật ngữ / Tên nhân vật (Glossary)</label>
-                    <p class="row-desc">Mỗi dòng một cặp Tên gốc = Cách dịch (hỗ trợ =, =&gt;, : · dùng chung cho LLM &amp; Whisper STT)</p>
+                  <div class="setting-row">
+                    <div class="row-info">
+                      <label class="row-label" for="prompt-preset">Preset phong cách dịch</label>
+                      <p id="prompt-preset-desc" class="row-desc">Khẩu ngữ tự nhiên, súc tích theo nhịp thoại phim và cảm xúc nhân vật.</p>
+                    </div>
+                    <div class="row-control">
+                      <select id="prompt-preset" class="select">
+                        <option value="cinema">Phim điện ảnh / Truyền hình</option>
+                        <option value="anime">Anime / Hoạt hình Nhật</option>
+                        <option value="historical">Cổ trang / Tiên hiệp / Kiếm hiệp</option>
+                        <option value="tech">Bài giảng / Công nghệ / Tài liệu</option>
+                        <option value="literal">Dịch sát nghĩa / Học ngoại ngữ</option>
+                        <option value="custom">Chỉ dùng System Prompt tùy chỉnh</option>
+                      </select>
+                    </div>
                   </div>
-                  <div class="stack-actions">
-                    <span id="glossary-entry-count" class="status-tag">0 / 40 mục</span>
+
+                  <div class="setting-stack">
+                    <div class="stack-head">
+                      <div class="row-info">
+                        <label class="row-label" for="custom-system-prompt">System Prompt tùy chỉnh</label>
+                        <p class="row-desc">Chỉ thị cố định ở phần System để tận dụng KV Prefix Cache không làm chậm dịch</p>
+                      </div>
+                      <div class="stack-actions">
+                        <span id="prompt-char-count" class="meta-readout mono">0 / 1200</span>
+                        <button id="insert-sample-prompt-btn" type="button" class="btn sm">Chèn mẫu gợi ý</button>
+                        <button id="clear-custom-prompt-btn" type="button" class="btn sm">Xóa</button>
+                      </div>
+                    </div>
+                    <textarea
+                      id="custom-system-prompt"
+                      class="textarea"
+                      rows="4"
+                      maxlength="1200"
+                      placeholder="Ví dụ: Luôn xưng hô anh - em thân mật giữa hai nhân vật chính; giữ nguyên tên riêng tiếng Anh"
+                    ></textarea>
                   </div>
                 </div>
-                <textarea
-                  id="glossary-text"
-                  class="textarea mono"
-                  rows="5"
-                  maxlength="2000"
-                  placeholder="Domain Expansion = Lãnh Địa Triển Khai&#10;Han Li = Hàn Lập&#10;# Dòng bắt đầu bằng # sẽ được bỏ qua"
-                ></textarea>
-              </div>
-            </div>
 
-            <div class="section-block panel-surface">
-              <div class="section-head">
-                <h2>Xem trước Prompt thực gửi</h2>
-                <span id="prompt-token-badge" class="status-tag accent">~0 tokens · KV-cache</span>
+                <div class="section-block panel-surface">
+                  <div class="section-head">
+                    <div>
+                      <h2>Bộ nhớ ngữ cảnh &amp; Bảng thuật ngữ</h2>
+                      <p class="section-note">Giữ nhất quán xưng hô, tên riêng và bối cảnh video đang xem</p>
+                    </div>
+                  </div>
+
+                  <div class="setting-row">
+                    <div class="row-info">
+                      <label class="row-label" for="auto-page-context">Tự động đọc ngữ cảnh trang</label>
+                      <p class="row-desc">Lấy tiêu đề &amp; mô tả video (hỗ trợ cả iframe) trong thẻ bảo vệ chống tiêm lệnh</p>
+                    </div>
+                    <div class="row-control">
+                      <input id="auto-page-context" class="toggle-check" type="checkbox" />
+                    </div>
+                  </div>
+
+                  <div class="setting-row">
+                    <div class="row-info">
+                      <label class="row-label" for="context-window-size">Số câu ngữ cảnh song ngữ</label>
+                      <p class="row-desc">Gửi kèm cặp thoại Gốc → Việt ngay trước đó để giữ mạch xưng hô (0 – 8)</p>
+                    </div>
+                    <div class="row-control row-with-unit">
+                      <input id="context-window-size" class="input mono" type="number" min="0" max="8" step="1" />
+                      <span class="unit mono">câu</span>
+                    </div>
+                  </div>
+
+                  <div class="setting-stack">
+                    <div class="stack-head">
+                      <div class="row-info">
+                        <label class="row-label" for="glossary-text">Bảng thuật ngữ / Tên nhân vật (Glossary)</label>
+                        <p class="row-desc">Mỗi dòng một cặp Tên gốc = Cách dịch (hỗ trợ =, =&gt;, : · dùng chung cho LLM &amp; Whisper STT)</p>
+                      </div>
+                      <div class="stack-actions">
+                        <span id="glossary-entry-count" class="meta-readout mono">0 / 40 mục</span>
+                      </div>
+                    </div>
+                    <textarea
+                      id="glossary-text"
+                      class="textarea mono"
+                      rows="5"
+                      maxlength="2000"
+                      placeholder="Domain Expansion = Lãnh Địa Triển Khai&#10;Han Li = Hàn Lập&#10;# Dòng bắt đầu bằng # sẽ được bỏ qua"
+                    ></textarea>
+                  </div>
+                </div>
               </div>
-              <pre id="prompt-preview-code" class="prompt-preview mono"></pre>
+
+              <div class="section-block panel-surface sticky-pane">
+                <div class="section-head">
+                  <div>
+                    <h2>Xem trước Prompt thực gửi</h2>
+                    <p class="section-note">Cập nhật trực tiếp theo preset, prompt tùy chỉnh và glossary</p>
+                  </div>
+                  <span id="prompt-token-badge" class="meta-readout mono" data-tone="accent">~0 tokens · KV-cache</span>
+                </div>
+                <pre id="prompt-preview-code" class="prompt-preview mono"></pre>
+              </div>
             </div>
           </section>
 
           <!-- Panel 3: HUD Appearance & Live 16:9 Preview -->
           <section class="panel-view" data-panel="hud">
-            <div class="section-block panel-surface">
-              <div class="section-head">
-                <h2>Xem trước Cinema HUD (16:9)</h2>
-                <span class="section-note">Cập nhật trực tiếp theo thông số bên dưới</span>
-              </div>
+            <div class="workbench-split split-hud">
+              <div class="section-block panel-surface sticky-pane">
+                <div class="section-head">
+                  <div>
+                    <h2>Xem trước Cinema HUD (16:9)</h2>
+                    <p class="section-note">Kéo thả trực tiếp phụ đề trong khung · Nhấp đúp để đặt lại giữa</p>
+                  </div>
+                  <div class="head-btn-group">
+                    <button id="preview-test-fade-btn" type="button" class="btn sm">Thử tự ẩn</button>
+                    <button id="preview-reset-pos-btn" type="button" class="btn sm">Đặt lại vị trí</button>
+                  </div>
+                </div>
 
-              <div id="hud-preview-stage" class="hud-preview-stage">
-                <div class="hud-preview-film">
-                  <div class="hud-preview-meta mono">Xem trước 16:9 · 00:14:28</div>
-                  <div id="preview-sub-anchor" class="preview-anchor">
-                    <div id="preview-sub-band" class="preview-sub-band" data-backdrop="glass">
-                      <div id="preview-orig" class="preview-orig">
-                        Lock the outer airlock before depressurizing the bay.
-                      </div>
-                      <div id="preview-trans" class="preview-trans">
-                        <span class="pv-stable">Khóa cửa khoang ngoài trước khi</span>
-                        <span class="pv-unstable">giảm áp khu vực.</span>
-                      </div>
+                <div class="preview-telemetry mono">
+                  <span id="preview-pos-readout">X: 50% · Y: 84%</span>
+                  <span class="meta-sep" aria-hidden="true">·</span>
+                  <span id="preview-fade-badge">Tự ẩn: 2.5s</span>
+                  <span class="meta-sep" aria-hidden="true">·</span>
+                  <span id="preview-native-cc-status" class="preview-meta-status" data-tone="accent">CC gốc: Đã ẩn</span>
+                </div>
+
+                <div id="hud-preview-stage" class="hud-preview-stage">
+                  <div id="hud-preview-film" class="hud-preview-film">
+                    <svg
+                      class="preview-scene-svg"
+                      viewBox="0 0 640 360"
+                      preserveAspectRatio="xMidYMid slice"
+                      aria-hidden="true"
+                    >
+                      <rect x="0" y="0" width="640" height="360" fill="#1b2a3b" />
+                      <rect x="0" y="0" width="640" height="190" fill="#4f6d8a" />
+                      <rect x="0" y="132" width="640" height="72" fill="#89a1b5" />
+                      <circle cx="495" cy="96" r="38" fill="#ecd5a3" />
+                      <rect x="0" y="182" width="640" height="34" fill="#c7ad83" />
+                      <polygon points="0,248 135,148 275,248" fill="#2d4156" />
+                      <polygon points="190,256 365,134 555,256" fill="#223346" />
+                      <polygon points="415,260 560,162 640,235 640,260" fill="#1b2938" />
+                      <rect x="0" y="246" width="640" height="114" fill="#17202b" />
+                      <rect x="210" y="254" width="220" height="44" rx="4" fill="#2b3d4f" />
+                      <rect x="260" y="268" width="120" height="18" rx="3" fill="#b79b73" />
+                      <rect x="18" y="340" width="604" height="4" rx="2" fill="#2b3544" />
+                      <rect x="18" y="340" width="248" height="4" rx="2" fill="#14b8a6" />
+                    </svg>
+
+                    <div class="hud-preview-meta mono">16:9 · 00:14:28</div>
+
+                    <div id="preview-native-cc" class="preview-native-cc" data-hidden="true">
+                      <span>[Phụ đề gốc YouTube] Lock the outer airlock now.</span>
                     </div>
-                    <div class="preview-capsule">
-                      <span class="status-bar" data-tone="ok" aria-hidden="true"></span>
-                      <span class="pv-pill mono">LIVE 410ms</span>
-                      <span>Đang dịch</span>
-                      <span>Song ngữ</span>
-                      <span id="preview-backdrop-label">Kính</span>
+
+                    <div
+                      id="preview-sub-anchor"
+                      class="preview-anchor"
+                      title="Kéo thả để chỉnh vị trí HUD · Nhấp đúp để đặt lại giữa"
+                    >
+                      <div id="preview-sub-band" class="preview-sub-band" data-backdrop="glass">
+                        <div id="preview-orig" class="preview-orig">
+                          Lock the outer airlock now.
+                        </div>
+                        <div id="preview-trans" class="preview-trans">
+                          <span class="pv-stable">Khóa cửa khoang ngoài</span>
+                          <span class="pv-unstable">ngay lập tức.</span>
+                        </div>
+                      </div>
+                      <div id="preview-capsule" class="preview-capsule" data-faded="false">
+                        <span class="pv-grip mono" aria-hidden="true">::</span>
+                        <span class="status-bar" data-tone="ok" aria-hidden="true"></span>
+                        <span class="pv-pill mono">LIVE 410ms</span>
+                        <span class="pv-chip" data-active="true">Đang dịch</span>
+                        <span id="preview-bi-chip" class="pv-chip" data-active="true">Song ngữ</span>
+                        <span id="preview-backdrop-label">Kính</span>
+                      </div>
                     </div>
                   </div>
                 </div>
               </div>
-            </div>
 
-            <div class="section-block panel-surface">
-              <div class="section-head">
-                <h2>Thông số hiển thị HUD</h2>
-              </div>
+              <div class="section-block panel-surface">
+                <div class="section-head">
+                  <div>
+                    <h2>Thông số hiển thị HUD</h2>
+                    <p class="section-note">Phản ánh trực tiếp cả 8 thông số sang khung xem trước bên cạnh</p>
+                  </div>
+                </div>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="hud-backdrop">Kiểu nền phụ đề</label>
-                  <p class="row-desc">Kính mờ, bóng chữ rạp chiếu phim hoặc nền đậm</p>
+                <div class="setting-row">
+                  <div class="row-info">
+                    <label class="row-label" for="hud-backdrop">Kiểu nền phụ đề</label>
+                    <p class="row-desc">Kính mờ, bóng chữ rạp chiếu phim hoặc nền đậm</p>
+                  </div>
+                  <div class="row-control">
+                    <select id="hud-backdrop" class="select">
+                      <option value="glass">Kính mờ (Smoked Glass)</option>
+                      <option value="cinema">Chữ rạp (Shadow Only)</option>
+                      <option value="solid">Nền đậm (Solid Matte)</option>
+                    </select>
+                  </div>
                 </div>
-                <div class="row-control">
-                  <select id="hud-backdrop" class="select">
-                    <option value="glass">Kính mờ (Smoked Glass)</option>
-                    <option value="cinema">Chữ rạp (Shadow Only)</option>
-                    <option value="solid">Nền đậm (Solid Matte)</option>
-                  </select>
-                </div>
-              </div>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="hud-font-px">Cỡ chữ dịch</label>
-                  <p class="row-desc">Giới hạn 14–42 px</p>
+                <div class="setting-row">
+                  <div class="row-info">
+                    <label class="row-label" for="hud-font-px">Cỡ chữ dịch</label>
+                    <p class="row-desc">Giới hạn 14–42 px</p>
+                  </div>
+                  <div class="row-control row-slider-unit">
+                    <input id="hud-font-range" class="range-slider" type="range" min="14" max="42" step="1" aria-label="Thanh trượt cỡ chữ dịch" />
+                    <input id="hud-font-px" class="input mono" type="number" min="14" max="42" step="1" />
+                    <span class="unit mono">px</span>
+                  </div>
                 </div>
-                <div class="row-control row-with-unit">
-                  <input id="hud-font-px" class="input mono" type="number" min="14" max="42" step="1" />
-                  <span class="unit mono">px</span>
-                </div>
-              </div>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="hud-opacity">Độ đậm nền kính</label>
-                  <p class="row-desc">Trong khoảng 0.20 – 1.00</p>
+                <div id="hud-opacity-row" class="setting-row">
+                  <div class="row-info">
+                    <label class="row-label" for="hud-opacity">Độ đậm nền phụ đề</label>
+                    <p class="row-desc">0.20 – 1.00 (áp dụng cho Kính mờ &amp; Nền đậm)</p>
+                    <span id="hud-opacity-note" class="row-hint-warn" hidden>Chế độ Chữ rạp không dùng khung nền — chuyển sang Kính mờ hoặc Nền đậm để chỉnh độ đậm.</span>
+                  </div>
+                  <div class="row-control row-slider-unit">
+                    <input id="hud-opacity-range" class="range-slider" type="range" min="0.2" max="1" step="0.05" aria-label="Thanh trượt độ đậm nền" />
+                    <input id="hud-opacity" class="input mono" type="number" min="0.2" max="1" step="0.05" />
+                    <span class="unit mono">alpha</span>
+                  </div>
                 </div>
-                <div class="row-control row-with-unit">
-                  <input id="hud-opacity" class="input mono" type="number" min="0.2" max="1" step="0.05" />
-                  <span class="unit mono">alpha</span>
-                </div>
-              </div>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="hud-pos-y">Vị trí dọc trên khung hình</label>
-                  <p class="row-desc">Hoặc kéo thả trực tiếp bằng biểu tượng :: trên HUD</p>
+                <div class="setting-row">
+                  <div class="row-info">
+                    <label class="row-label" for="hud-pos-x">Vị trí ngang trên khung hình</label>
+                    <p class="row-desc">0% mép trái · 50% chính giữa · 100% mép phải</p>
+                  </div>
+                  <div class="row-control row-slider-unit">
+                    <input id="hud-pos-x-range" class="range-slider" type="range" min="0" max="100" step="1" aria-label="Thanh trượt vị trí ngang" />
+                    <input id="hud-pos-x" class="input mono" type="number" min="0" max="100" step="1" />
+                    <span class="unit mono">%</span>
+                  </div>
                 </div>
-                <div class="row-control row-with-unit">
-                  <input id="hud-pos-y" class="input mono" type="number" min="4" max="92" step="2" />
-                  <span class="unit mono">%</span>
-                </div>
-              </div>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="hud-fade-ms">Tự ẩn thanh điều khiển sau</label>
-                  <p class="row-desc">800 – 8000 ms không di chuột</p>
+                <div class="setting-row">
+                  <div class="row-info">
+                    <label class="row-label" for="hud-pos-y">Vị trí dọc trên khung hình</label>
+                    <p class="row-desc">0% mép trên đến 100% mép dưới màn hình</p>
+                  </div>
+                  <div class="row-control row-slider-unit">
+                    <input id="hud-pos-y-range" class="range-slider" type="range" min="0" max="100" step="1" aria-label="Thanh trượt vị trí dọc" />
+                    <input id="hud-pos-y" class="input mono" type="number" min="0" max="100" step="1" />
+                    <span class="unit mono">%</span>
+                  </div>
                 </div>
-                <div class="row-control row-with-unit">
-                  <input id="hud-fade-ms" class="input mono" type="number" min="800" max="8000" step="100" />
-                  <span class="unit mono">ms</span>
-                </div>
-              </div>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="hud-bilingual">Hiển thị dòng gốc song ngữ</label>
+                <div class="setting-row">
+                  <div class="row-info">
+                    <label class="row-label" for="hud-fade-ms">Tự ẩn thanh điều khiển sau</label>
+                    <p class="row-desc">800 – 8000 ms không di chuột</p>
+                  </div>
+                  <div class="row-control row-slider-unit">
+                    <input id="hud-fade-range" class="range-slider" type="range" min="800" max="8000" step="100" aria-label="Thanh trượt thời gian tự ẩn" />
+                    <input id="hud-fade-ms" class="input mono" type="number" min="800" max="8000" step="100" />
+                    <span class="unit mono">ms</span>
+                  </div>
                 </div>
-                <div class="row-control">
-                  <input id="hud-bilingual" class="toggle-check" type="checkbox" />
-                </div>
-              </div>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="hud-hide-native-cc">Ẩn phụ đề gốc trình phát khi HUD hoạt động</label>
-                  <p class="row-desc">Tự động làm mờ khung phụ đề gốc YouTube để tránh chồng chữ với HUD</p>
+                <div class="setting-row">
+                  <div class="row-info">
+                    <label class="row-label" for="hud-bilingual">Hiển thị dòng gốc song ngữ</label>
+                    <p class="row-desc">Hiển thị câu gốc phía trên bản dịch tiếng Việt</p>
+                  </div>
+                  <div class="row-control">
+                    <input id="hud-bilingual" class="toggle-check" type="checkbox" />
+                  </div>
                 </div>
-                <div class="row-control">
-                  <input id="hud-hide-native-cc" class="toggle-check" type="checkbox" />
+
+                <div class="setting-row">
+                  <div class="row-info">
+                    <label class="row-label" for="hud-hide-native-cc">Ẩn phụ đề gốc trình phát khi HUD hoạt động</label>
+                    <p class="row-desc">Tự động làm mờ khung phụ đề gốc YouTube để tránh chồng chữ</p>
+                  </div>
+                  <div class="row-control">
+                    <input id="hud-hide-native-cc" class="toggle-check" type="checkbox" />
+                  </div>
                 </div>
               </div>
             </div>
@@ -563,164 +723,365 @@
 
           <!-- Panel 3B: Latency Tuning -->
           <section class="panel-view" data-panel="latency">
-            <div class="section-block panel-surface">
-              <div class="section-head">
-                <h2>Tham số Micro-VAD &amp; Lookahead</h2>
-                <span class="section-note">Tinh chỉnh cân bằng giữa độ nhạy và độ ngắt câu</span>
+            <div class="group-bar group-bar-top">
+              <div class="group-bar-copy">
+                <h3>Combo cài đặt theo mục đích</h3>
+                <span class="group-bar-note">Áp dụng nhanh 4 tham số tốc độ phù hợp hoàn cảnh xem (không thay đổi Engine hay API Key)</span>
+              </div>
+              <span id="speed-preset-active-badge" class="meta-readout mono" data-tone="accent">Phim &amp; Anime (Mặc định)</span>
+            </div>
+
+            <div class="speed-preset-grid">
+              <button type="button" class="speed-preset-card" data-speed-preset="livestream" data-active="false">
+                <div class="preset-card-head">
+                  <span class="status-bar preset-bar" aria-hidden="true"></span>
+                  <span class="preset-card-name">Livestream &amp; Gaming</span>
+                </div>
+                <p class="preset-card-desc">Phản hồi nhanh nhất cho hội thoại ngắn, trận đấu trực tiếp và stream nói nhanh.</p>
+                <div class="preset-card-foot">
+                  <div class="preset-card-specs mono"><span>VAD 220ms</span><span>Max 1800ms</span><span>Đón 15s</span><span>Hàng đợi 1</span></div>
+                  <div class="preset-card-rec">Gợi ý: Deepgram Nova Live / Gemini Live</div>
+                </div>
+              </button>
+
+              <button type="button" class="speed-preset-card" data-speed-preset="cinema" data-active="true">
+                <div class="preset-card-head">
+                  <span class="status-bar preset-bar" aria-hidden="true"></span>
+                  <span class="preset-card-name">Phim &amp; Anime (Mặc định)</span>
+                </div>
+                <p class="preset-card-desc">Giữ nhịp ngắt câu tự nhiên, đón đầu 30 giây phụ đề mềm cho trải nghiệm 0ms.</p>
+                <div class="preset-card-foot">
+                  <div class="preset-card-specs mono"><span>VAD 320ms</span><span>Max 2400ms</span><span>Đón 30s</span><span>Hàng đợi 2</span></div>
+                  <div class="preset-card-rec">Gợi ý: Gemini Live / Gemini Flash</div>
+                </div>
+              </button>
+
+              <button type="button" class="speed-preset-card" data-speed-preset="lecture" data-active="false">
+                <div class="preset-card-head">
+                  <span class="status-bar preset-bar" aria-hidden="true"></span>
+                  <span class="preset-card-name">Học tập &amp; Hội thảo</span>
+                </div>
+                <p class="preset-card-desc">Chờ dứt câu dài để giữ mạch lập luận, hạn chế cắt ngang thuật ngữ chuyên ngành.</p>
+                <div class="preset-card-foot">
+                  <div class="preset-card-specs mono"><span>VAD 560ms</span><span>Max 3800ms</span><span>Đón 45s</span><span>Hàng đợi 3</span></div>
+                  <div class="preset-card-rec">Gợi ý: Groq Whisper / Gemini Audio VAD</div>
+                </div>
+              </button>
+
+              <button type="button" class="speed-preset-card" data-speed-preset="economy" data-active="false">
+                <div class="preset-card-head">
+                  <span class="status-bar preset-bar" aria-hidden="true"></span>
+                  <span class="preset-card-name">Tiết kiệm API &amp; Mạng yếu</span>
+                </div>
+                <p class="preset-card-desc">Gom đoạn thoại dài hơn để giảm lượt gọi API/phút và ổn định khi mạng chập chờn.</p>
+                <div class="preset-card-foot">
+                  <div class="preset-card-specs mono"><span>VAD 700ms</span><span>Max 4200ms</span><span>Đón 20s</span><span>Hàng đợi 2</span></div>
+                  <div class="preset-card-rec">Gợi ý: Groq Whisper / Local Companion</div>
+                </div>
+              </button>
+            </div>
+
+            <div class="workbench-split split-latency">
+              <div class="section-block panel-surface">
+                <div class="section-head">
+                  <div>
+                    <h2>Tham số Micro-VAD &amp; Lookahead</h2>
+                    <p class="section-note">Tinh chỉnh thủ công cân bằng giữa độ nhạy và độ liền mạch câu thoại</p>
+                  </div>
+                </div>
+
+                <div class="setting-list">
+                  <div class="setting-row">
+                    <div class="row-info">
+                      <label class="row-label" for="vad-pause-ms">Ngắt khoảng lặng Micro-VAD</label>
+                      <p class="row-desc">Gửi câu ngay khi nhân vật ngưng nói đủ lâu (180 – 1200 ms; Gemini Live tối thiểu 300ms)</p>
+                      <span id="vad-pause-scope" class="scope-note" data-active="true">Đang áp dụng</span>
+                    </div>
+                    <div class="row-control row-with-unit">
+                      <input id="vad-pause-ms" class="input mono" type="number" min="180" max="1200" step="20" />
+                      <span class="unit mono">ms</span>
+                    </div>
+                  </div>
+
+                  <div class="setting-row">
+                    <div class="row-info">
+                      <label class="row-label" for="vad-max-ms">Cắt đoạn thoại dài tối đa</label>
+                      <p class="row-desc">Tự tách ở điểm trũng năng lượng kèm 200ms chồng lấn (1200 – 4500 ms)</p>
+                      <span id="vad-max-scope" class="scope-note" data-active="true">Đang áp dụng</span>
+                    </div>
+                    <div class="row-control row-with-unit">
+                      <input id="vad-max-ms" class="input mono" type="number" min="1200" max="4500" step="100" />
+                      <span class="unit mono">ms</span>
+                    </div>
+                  </div>
+
+                  <div class="setting-row">
+                    <div class="row-info">
+                      <label class="row-label" for="lookahead-sec">Cửa sổ đón đầu phụ đề mềm</label>
+                      <p class="row-desc">Dịch trước số giây sắp phát cho trải nghiệm 0ms (10 – 60 giây)</p>
+                      <span class="scope-note" data-active="true">Áp dụng cho Track 0 phụ đề mềm</span>
+                    </div>
+                    <div class="row-control row-with-unit">
+                      <input id="lookahead-sec" class="input mono" type="number" min="10" max="60" step="5" />
+                      <span class="unit mono">giây</span>
+                    </div>
+                  </div>
+
+                  <div class="setting-row">
+                    <div class="row-info">
+                      <label class="row-label" for="backpressure-max">Giới hạn hàng đợi Backpressure</label>
+                      <p class="row-desc">Tự bỏ gói cũ nếu mạng nghẽn để tránh trễ dồn (1 – 4 gói)</p>
+                      <span id="backpressure-scope" class="scope-note" data-active="false">Chỉ áp dụng cho chế độ cắt đoạn VAD</span>
+                    </div>
+                    <div class="row-control row-with-unit">
+                      <input id="backpressure-max" class="input mono" type="number" min="1" max="4" step="1" />
+                      <span class="unit mono">gói</span>
+                    </div>
+                  </div>
+                </div>
               </div>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="vad-pause-ms">Ngắt khoảng lặng Micro-VAD</label>
-                  <p class="row-desc">Gửi câu ngay khi nhân vật ngưng nói đủ lâu (180 – 1200 ms)</p>
+              <div class="section-block panel-surface">
+                <div class="section-head">
+                  <div>
+                    <h2>Âm thanh &amp; Bộ nhớ đệm</h2>
+                    <p class="section-note">Tùy chọn phát tiếng tab và quản lý bộ nhớ bản dịch cục bộ</p>
+                  </div>
                 </div>
-                <div class="row-control row-with-unit">
-                  <input id="vad-pause-ms" class="input mono" type="number" min="180" max="1200" step="20" />
-                  <span class="unit mono">ms</span>
-                </div>
-              </div>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="vad-max-ms">Cắt đoạn thoại dài tối đa</label>
-                  <p class="row-desc">Tự tách ở điểm trũng năng lượng kèm 200ms chồng lấn (1200 – 4500 ms)</p>
-                </div>
-                <div class="row-control row-with-unit">
-                  <input id="vad-max-ms" class="input mono" type="number" min="1200" max="4500" step="100" />
-                  <span class="unit mono">ms</span>
-                </div>
-              </div>
+                <div class="setting-list">
+                  <div class="setting-row setting-row-compact">
+                    <div class="row-info">
+                      <label class="row-label" for="mute-tab-audio">Tắt tiếng loa khi dịch (Silent Monitor)</label>
+                      <p class="row-desc">Đặt GainNode = 0 để xem im lặng trong khi vẫn bắt đủ âm thanh (cũng có nút nhanh ở Popup)</p>
+                    </div>
+                    <div class="row-control">
+                      <input id="mute-tab-audio" class="toggle-check" type="checkbox" />
+                    </div>
+                  </div>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="lookahead-sec">Cửa sổ đón đầu phụ đề mềm</label>
-                  <p class="row-desc">Dịch trước số giây sắp phát cho trải nghiệm 0ms (10 – 60 giây)</p>
-                </div>
-                <div class="row-control row-with-unit">
-                  <input id="lookahead-sec" class="input mono" type="number" min="10" max="60" step="5" />
-                  <span class="unit mono">giây</span>
-                </div>
-              </div>
-
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="backpressure-max">Giới hạn hàng đợi Backpressure</label>
-                  <p class="row-desc">Tự bỏ gói cũ nếu mạng nghẽn để tránh trễ dồn (1 – 4 gói)</p>
-                </div>
-                <div class="row-control row-with-unit">
-                  <input id="backpressure-max" class="input mono" type="number" min="1" max="4" step="1" />
-                  <span class="unit mono">gói</span>
+                  <div class="setting-stack">
+                    <div class="row-info">
+                      <span class="row-label">Bộ nhớ đệm bản dịch cục bộ</span>
+                      <p class="row-desc">Xóa toàn bộ bản dịch phụ đề mềm (IndexedDB &amp; bộ nhớ tab đang mở) để dịch lại từ đầu</p>
+                    </div>
+                    <div class="stack-actions-left">
+                      <button id="clear-translation-cache-btn" type="button" class="btn sm">Xóa bộ nhớ đệm bản dịch</button>
+                    </div>
+                    <span id="clear-cache-status" class="inline-feedback" hidden></span>
+                  </div>
                 </div>
               </div>
-
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="mute-tab-audio">Tắt tiếng loa khi dịch (Silent Monitor)</label>
-                  <p class="row-desc">Đặt GainNode = 0 để xem im lặng trong khi vẫn bắt đủ âm thanh</p>
-                </div>
-                <div class="row-control">
-                  <input id="mute-tab-audio" class="toggle-check" type="checkbox" />
-                </div>
-              </div>
-
-              <div class="setting-row">
-                <div class="row-info">
-                  <span class="row-label">Bộ nhớ đệm bản dịch cục bộ</span>
-                  <p class="row-desc">Xóa toàn bộ bản dịch phụ đề mềm đã lưu trong IndexedDB để dịch lại từ đầu</p>
-                </div>
-                <div class="row-control">
-                  <button id="clear-translation-cache-btn" type="button" class="btn sm">Xóa bộ nhớ đệm bản dịch</button>
-                </div>
-              </div>
-              <span id="clear-cache-status" class="inline-feedback" hidden></span>
             </div>
           </section>
 
           <!-- Panel 4: Local Whisper Companion -->
           <section class="panel-view" data-panel="companion">
-            <div class="section-block panel-surface">
-              <div class="section-head">
-                <h2>Local Whisper Companion (127.0.0.1)</h2>
-                <button id="test-companion-btn" type="button" class="btn sm">Kiểm tra WebSocket</button>
-              </div>
-              <div id="test-companion-status" class="inline-feedback" hidden></div>
+            <div class="workbench-split split-companion">
+              <div class="section-block panel-surface">
+                <div class="section-head">
+                  <div>
+                    <h2>Hướng dẫn cài đặt &amp; khởi chạy từ đầu</h2>
+                    <p class="section-note">Thực hiện lần lượt từ bước 00 đến 03 để chạy Faster-Whisper cục bộ không cần API trả phí</p>
+                  </div>
+                </div>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="local-host">Host cục bộ</label>
-                  <p class="row-desc">Chỉ chấp nhận 127.0.0.1 hoặc localhost</p>
-                </div>
-                <div class="row-control">
-                  <input id="local-host" class="input mono" type="text" placeholder="127.0.0.1" />
+                <div class="companion-guide">
+                  <div class="guide-row">
+                    <span class="guide-step-index mono">00</span>
+                    <div class="guide-step-body">
+                      <div class="guide-step-title">Chuẩn bị môi trường &amp; mở đúng thư mục (bắt buộc làm trước)</div>
+                      <ul class="guide-list">
+                        <li>Đảm bảo bạn đang có <strong>thư mục mã nguồn <code>subpulse</code></strong> (chứa thư mục <code>companion\</code>). Gói cài extension <code>.zip</code> không kèm mã nguồn Python Companion.</li>
+                        <li>Cài sẵn <strong>uv</strong> (khuyên dùng, tự tải Python 3.12 chuẩn) hoặc <strong>Python 3.10–3.12</strong>: mở PowerShell chạy <code>winget install --id astral-sh.uv -e</code> (hoặc <code>winget install --id Python.Python.3.12 -e</code>), sau đó <strong>mở lại PowerShell mới</strong>.</li>
+                        <li><strong>Chuyển vào thư mục gốc <code>subpulse</code> trước khi chạy lệnh:</strong> gõ <code>cd &lt;đường-dẫn-thư-mục-subpulse&gt;</code> (ví dụ <code>cd D:\projects\subpulse</code>).</li>
+                      </ul>
+                      <div class="alert warn">
+                        <strong>Tránh lỗi hay gặp:</strong> Nếu mở PowerShell mặc định tại <code>C:\Users\...</code> mà chạy thẳng <code>.\companion\start-companion.ps1</code>, Windows sẽ báo <em>"The argument '.\companion\start-companion.ps1' ... does not exist"</em>. Hãy chắc chắn bạn đã <code>cd</code> vào đúng thư mục gốc <code>subpulse</code> (hoặc dán đường dẫn tuyệt đối tới file <code>start-companion.ps1</code>).
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="guide-row">
+                    <span class="guide-step-index mono">01</span>
+                    <div class="guide-step-body">
+                      <div class="guide-step-title">Chạy máy chủ Companion trên Windows PowerShell</div>
+                      <p class="row-desc">Lệnh bên dưới tự động cập nhật theo <strong>Model</strong> và <strong>Cổng</strong> ở khung cấu hình bên phải. Lần đầu chạy sẽ tự cài <code>.venv-whisper</code> và tải model (500MB–3GB, mất 1–3 phút) trước khi in dòng <code>Listening on...</code> và <code>Auth token: ...</code>.</p>
+                      <div class="cmd-banner panel-subtle">
+                        <div class="cmd-head">
+                          <span>PowerShell · chạy từ thư mục gốc <code>subpulse</code></span>
+                          <div class="cmd-head-actions">
+                            <span id="copy-companion-feedback" class="copy-feedback" hidden>Đã sao chép</span>
+                            <button id="copy-companion-cmd" type="button" class="btn sm">Sao chép</button>
+                          </div>
+                        </div>
+                        <pre class="cmd-pre"><code id="companion-cmd" class="cmd-code mono">powershell -ExecutionPolicy Bypass -File .\companion\start-companion.ps1 -Model small -Port 8765</code></pre>
+                      </div>
+                      <p class="row-desc">Nếu lần cài đầu bị ngắt mạng giữa chừng, chạy lại lệnh với cờ <code>-Reinstall</code> ở cuối để tự tạo lại môi trường sạch.</p>
+                    </div>
+                  </div>
+
+                  <div class="guide-row">
+                    <span class="guide-step-index mono">02</span>
+                    <div class="guide-step-body">
+                      <div class="guide-step-title">Dán Auth Token &amp; bấm Kiểm tra WebSocket</div>
+                      <p class="row-desc">Copy chuỗi hex sau dòng <code>Auth token:</code> trong cửa sổ PowerShell (hoặc đọc file <code>%LOCALAPPDATA%\SubPulse\companion_token.txt</code>), dán vào ô <strong>Bearer Token xác thực</strong> bên phải rồi bấm <strong>Kiểm tra WebSocket</strong>.</p>
+                    </div>
+                  </div>
+
+                  <div class="guide-row">
+                    <span class="guide-step-index mono">03</span>
+                    <div class="guide-step-body">
+                      <div class="guide-step-title">Kích hoạt Local Companion làm Engine mặc định &amp; Lưu cài đặt</div>
+                      <p class="row-desc">Kiểm tra thành công chỉ mới xác nhận kết nối — đặt Local Companion làm Engine mặc định rồi bấm <strong>Lưu cài đặt</strong> ở thanh bên trái.</p>
+                      <div class="stack-actions-left">
+                        <button id="use-local-companion-btn" type="button" class="btn sm btn-accent-soft">
+                          Chọn Local Companion làm Engine mặc định
+                        </button>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </div>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="local-port">Cổng WebSocket</label>
+              <div class="section-block panel-surface sticky-pane">
+                <div class="section-head">
+                  <div>
+                    <h2>Thông số kết nối (127.0.0.1)</h2>
+                    <span id="companion-active-engine-badge" class="meta-readout" data-tone="neutral">Engine hiện tại: gemini-live</span>
+                  </div>
+                  <button id="test-companion-btn" type="button" class="btn sm">Kiểm tra WebSocket</button>
                 </div>
-                <div class="row-control row-with-unit">
-                  <input id="local-port" class="input mono" type="number" min="1024" max="65535" />
-                  <span class="unit mono">TCP</span>
-                </div>
-              </div>
+                <div id="test-companion-status" class="inline-feedback" hidden></div>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="key-local-token">Bearer Token xác thực</label>
-                  <p class="row-desc">Tự tạo tại %LOCALAPPDATA%\SubPulse\companion_token.txt khi chạy Companion</p>
-                </div>
-                <div class="row-control input-secret-wrap">
-                  <input id="key-local-token" class="input mono" type="password" placeholder="Dán mã hex token..." autocomplete="off" />
-                  <button type="button" class="btn sm reveal-btn" data-reveal-for="key-local-token">Hiện</button>
-                </div>
-              </div>
+                <div class="cred-fields">
+                  <div class="cred-field-pair">
+                    <div class="cred-field">
+                      <label class="cred-label" for="local-host">Host cục bộ</label>
+                      <input id="local-host" class="input mono" type="text" placeholder="127.0.0.1" />
+                    </div>
 
-              <div class="setting-row">
-                <div class="row-info">
-                  <label class="row-label" for="local-whisper-select">Model Faster-Whisper ưu tiên</label>
-                  <p class="row-desc">Gửi gợi ý model khi khởi chạy phiên Companion</p>
-                </div>
-                <div class="row-control stack-sm">
-                  <select id="local-whisper-select" class="select"></select>
-                  <input id="local-whisper-custom" class="input" type="text" placeholder="Nhập model ID thủ công" hidden />
-                </div>
-              </div>
+                    <div class="cred-field">
+                      <label class="cred-label" for="local-port">Cổng WebSocket (TCP)</label>
+                      <input id="local-port" class="input mono" type="number" min="1024" max="65535" />
+                    </div>
+                  </div>
 
-              <div class="cmd-banner">
-                <div class="cmd-head">
-                  <span>Lệnh khởi chạy Companion trên Windows</span>
-                  <button id="copy-companion-cmd" type="button" class="btn sm">Sao chép</button>
+                  <div class="cred-field">
+                    <label class="cred-label" for="key-local-token">Bearer Token xác thực</label>
+                    <div class="input-secret-wrap">
+                      <input id="key-local-token" class="input mono" type="password" placeholder="Dán mã hex token..." autocomplete="off" />
+                      <button type="button" class="btn sm reveal-btn" data-reveal-for="key-local-token">Hiện</button>
+                    </div>
+                    <p class="row-desc">Tự tạo tại %LOCALAPPDATA%\SubPulse\companion_token.txt khi chạy Companion</p>
+                  </div>
+
+                  <div class="cred-field">
+                    <label class="cred-label" for="local-whisper-select">Model Faster-Whisper khi khởi chạy</label>
+                    <div class="stack-sm">
+                      <select id="local-whisper-select" class="select"></select>
+                      <input id="local-whisper-custom" class="input" type="text" placeholder="Nhập model ID thủ công" hidden />
+                    </div>
+                    <p class="row-desc">Tự đồng bộ vào cờ -Model ở bước 01 (đổi model cần khởi động lại Companion)</p>
+                  </div>
                 </div>
-                <code id="companion-cmd" class="cmd-code mono">powershell -ExecutionPolicy Bypass -File .\companion\start-companion.ps1</code>
               </div>
             </div>
           </section>
 
           <!-- Panel 5: Keyboard Shortcuts -->
           <section class="panel-view" data-panel="shortcuts">
-            <div class="section-block panel-surface">
-              <div class="section-head">
-                <h2>Phím tắt nhanh trong HUD</h2>
-                <span class="section-note">Hoạt động cả khi đang phát video toàn màn hình</span>
+            <div class="workbench-split split-shortcuts">
+              <div class="section-block panel-surface">
+                <div class="section-head">
+                  <div>
+                    <h2>Phím tắt nhanh trong HUD</h2>
+                    <p class="section-note">Tùy chỉnh trực tiếp tổ hợp phím — hoạt động trên mọi trang video kể cả toàn màn hình</p>
+                  </div>
+                  <button id="reset-shortcuts-btn" type="button" class="btn sm">Khôi phục mặc định</button>
+                </div>
+
+                <div id="shortcut-record-hint" class="inline-feedback" hidden></div>
+                <div id="shortcut-conflict-banner" class="inline-feedback" data-ok="false" hidden></div>
+
+                <div class="shortcut-table">
+                  <div class="shortcut-row" data-shortcut-row="toggleTranslation">
+                    <div class="row-info">
+                      <span class="row-label">Bật / Tạm dừng dịch trực tiếp</span>
+                      <p class="row-desc">Áp dụng trên tab video hiện tại</p>
+                    </div>
+                    <div class="shortcut-controls">
+                      <div class="shortcut-keys" data-shortcut-keys="toggleTranslation">
+                        <kbd class="kbd-keycap">Alt</kbd><kbd class="kbd-keycap">T</kbd>
+                      </div>
+                      <button type="button" class="btn sm shortcut-record-btn" data-shortcut-record="toggleTranslation" data-recording="false">Đổi phím</button>
+                      <button type="button" class="btn sm shortcut-clear-btn" data-shortcut-clear="toggleTranslation" title="Xóa phím tắt">Xóa</button>
+                    </div>
+                  </div>
+
+                  <div class="shortcut-row" data-shortcut-row="toggleBilingual">
+                    <div class="row-info">
+                      <span class="row-label">Bật / Tắt dòng gốc song ngữ</span>
+                      <p class="row-desc">Chuyển đổi nhanh giữa song ngữ và chỉ hiển thị bản dịch</p>
+                    </div>
+                    <div class="shortcut-controls">
+                      <div class="shortcut-keys" data-shortcut-keys="toggleBilingual">
+                        <kbd class="kbd-keycap">Alt</kbd><kbd class="kbd-keycap">B</kbd>
+                      </div>
+                      <button type="button" class="btn sm shortcut-record-btn" data-shortcut-record="toggleBilingual" data-recording="false">Đổi phím</button>
+                      <button type="button" class="btn sm shortcut-clear-btn" data-shortcut-clear="toggleBilingual" title="Xóa phím tắt">Xóa</button>
+                    </div>
+                  </div>
+
+                  <div class="shortcut-row" data-shortcut-row="toggleHud">
+                    <div class="row-info">
+                      <span class="row-label">Hiện / Ẩn Cinema HUD</span>
+                      <p class="row-desc">Ẩn hoặc gọi lại khung phụ đề trên tab hiện tại</p>
+                    </div>
+                    <div class="shortcut-controls">
+                      <div class="shortcut-keys" data-shortcut-keys="toggleHud">
+                        <kbd class="kbd-keycap">Alt</kbd><kbd class="kbd-keycap">H</kbd>
+                      </div>
+                      <button type="button" class="btn sm shortcut-record-btn" data-shortcut-record="toggleHud" data-recording="false">Đổi phím</button>
+                      <button type="button" class="btn sm shortcut-clear-btn" data-shortcut-clear="toggleHud" title="Xóa phím tắt">Xóa</button>
+                    </div>
+                  </div>
+
+                  <div class="shortcut-row" data-shortcut-row="toggleLock">
+                    <div class="row-info">
+                      <span class="row-label">Khóa / Mở khóa kéo thả vị trí HUD</span>
+                      <p class="row-desc">Chống kéo lệch vô tình khi xem phim</p>
+                    </div>
+                    <div class="shortcut-controls">
+                      <div class="shortcut-keys" data-shortcut-keys="toggleLock">
+                        <kbd class="kbd-keycap">Alt</kbd><kbd class="kbd-keycap">L</kbd>
+                      </div>
+                      <button type="button" class="btn sm shortcut-record-btn" data-shortcut-record="toggleLock" data-recording="false">Đổi phím</button>
+                      <button type="button" class="btn sm shortcut-clear-btn" data-shortcut-clear="toggleLock" title="Xóa phím tắt">Xóa</button>
+                    </div>
+                  </div>
+                </div>
               </div>
 
-              <div class="shortcut-table">
-                <div class="shortcut-row">
-                  <div class="shortcut-keys"><kbd class="kbd-keycap">Alt</kbd><kbd class="kbd-keycap">T</kbd></div>
-                  <div class="shortcut-desc">Bật hoặc tạm dừng dịch trên tab đang xem</div>
+              <div class="section-block panel-surface">
+                <div class="section-head">
+                  <div>
+                    <h2>Quy tắc &amp; Phím tắt Chrome</h2>
+                    <p class="section-note">Gắn phím trong trang và phạm vi toàn trình duyệt</p>
+                  </div>
                 </div>
-                <div class="shortcut-row">
-                  <div class="shortcut-keys"><kbd class="kbd-keycap">Alt</kbd><kbd class="kbd-keycap">B</kbd></div>
-                  <div class="shortcut-desc">Bật hoặc tắt dòng chữ gốc song ngữ phía trên phụ đề dịch</div>
-                </div>
-                <div class="shortcut-row">
-                  <div class="shortcut-keys"><kbd class="kbd-keycap">Alt</kbd><kbd class="kbd-keycap">H</kbd></div>
-                  <div class="shortcut-desc">Ẩn hoặc hiện toàn bộ khung HUD</div>
-                </div>
-                <div class="shortcut-row">
-                  <div class="shortcut-keys"><kbd class="kbd-keycap">Alt</kbd><kbd class="kbd-keycap">L</kbd></div>
-                  <div class="shortcut-desc">Khóa hoặc mở khóa kéo thả vị trí dọc</div>
+                <div class="shortcut-aside">
+                  <ul class="guide-list">
+                    <li>Tổ hợp phím cần kèm phím bổ trợ (<code>Alt</code>, <code>Ctrl</code>, <code>Meta</code>) hoặc dùng trực tiếp <code>F1</code>–<code>F12</code>.</li>
+                    <li>Tự động bỏ qua khi con trỏ đang nằm trong ô nhập chữ hoặc bình luận.</li>
+                    <li>Nhấn <code>Esc</code> trong lúc đang ghi để hủy thay đổi.</li>
+                  </ul>
+                  <div class="shortcut-aside-foot">
+                    <p class="row-desc">Cần thêm phím tắt hoạt động cả khi cửa sổ không lấy nét?</p>
+                    <button id="open-chrome-shortcuts-btn" type="button" class="btn sm">
+                      Mở phím tắt Chrome
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>

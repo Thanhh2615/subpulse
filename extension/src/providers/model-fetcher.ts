@@ -397,8 +397,17 @@ export async function fetchProviderModels(
         fetchedAtMs: now,
       };
     }
+    const isGroqEndpoint = (() => {
+      try {
+        const host = new URL(baseUrl).hostname.toLowerCase();
+        return host === 'api.groq.com' || host.endsWith('.groq.com');
+      } catch {
+        return false;
+      }
+    })();
     const compatKey =
-      settings.keys.openaiCompatibleApiKey.trim() || settings.keys.groqApiKey.trim();
+      settings.keys.openaiCompatibleApiKey.trim() ||
+      (isGroqEndpoint ? settings.keys.groqApiKey.trim() : '');
     if (!compatKey && !isLoopbackUrl(baseUrl)) {
       return {
         ok: false,

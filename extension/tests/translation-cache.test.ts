@@ -435,4 +435,28 @@ describe('translation-cache', () => {
     expect(afterQuota.get('q1')).toBe('VI:q1');
     expect(afterQuota.get('q2')).toBe('VI:q2');
   });
+
+  it('prevents in-flight getMany/setMany from resurrecting entries after concurrent clear()', async () => {
+    const { factory } = createFakeIndexedDb();
+    vi.stubGlobal('indexedDB', factory);
+
+    const cache = createIndexedDbTranslationCache({
+      dbName: 'test_clear_race',
+      maxEntries: 50,
+    });
+    await cache.setMany([{ key: 'k1', value: 'VI:old' }]);
+
+    // New instance has empty L1 -> getMany must read asynchronously from IDB
+    const readerCache = createIndexedDbTranslationCache({
+      dbName: 'test_clear_race',
+      maxEntries: 50,
+    });
+    const pendingRead = readerCache.getMany(['k1']);
+    const pendingClear = readerCache.clear();
+    await Promise.all([pendingRead, pendingClear]);
+
+    // After clear completes, stale read must NOT have resurrected k1 in L1 or IDB
+    expect(await readerCache.size()).toBe(0);
+    expect((await readerCache.getMany(['k1'])).has('k1')).toBe(false);
+  });
 });

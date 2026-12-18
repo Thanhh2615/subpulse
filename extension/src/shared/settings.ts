@@ -1,3 +1,9 @@
+import {
+  DEFAULT_SHORTCUTS,
+  areShortcutsEqual,
+  sanitizeShortcuts,
+  type ShortcutMap,
+} from './shortcuts';
 import type {
   ApiKeysConfig,
   AudioProviderId,
@@ -68,6 +74,7 @@ export const DEFAULT_SETTINGS: SubPulseSettings = {
   fontSizePx: 22,
   hudOpacity: 0.78,
   hudAutoFadeMs: 2500,
+  hudPosXPercent: 50,
   hudPosYPercent: 84,
   vadPauseMs: 320,
   vadMaxSegmentMs: 2400,
@@ -87,6 +94,7 @@ export const DEFAULT_SETTINGS: SubPulseSettings = {
   glossaryText: '',
   autoPageContext: true,
   contextWindowSize: 4,
+  shortcuts: DEFAULT_SHORTCUTS,
   keys: DEFAULT_KEYS,
 };
 
@@ -204,7 +212,11 @@ function sanitizeKeys(raw: unknown): ApiKeysConfig {
 
 export function sanitizeSettings(raw: unknown): SubPulseSettings {
   if (!isRecord(raw)) {
-    return { ...DEFAULT_SETTINGS, keys: { ...DEFAULT_KEYS } };
+    return {
+      ...DEFAULT_SETTINGS,
+      shortcuts: { ...DEFAULT_SHORTCUTS },
+      keys: { ...DEFAULT_KEYS },
+    };
   }
 
   return {
@@ -239,7 +251,20 @@ export function sanitizeSettings(raw: unknown): SubPulseSettings {
       8000,
       true,
     ),
-    hudPosYPercent: coerceNumber(raw.hudPosYPercent, DEFAULT_SETTINGS.hudPosYPercent, 4, 92, true),
+    hudPosXPercent: coerceNumber(
+      raw.hudPosXPercent,
+      DEFAULT_SETTINGS.hudPosXPercent,
+      0,
+      100,
+      false,
+    ),
+    hudPosYPercent: coerceNumber(
+      raw.hudPosYPercent,
+      DEFAULT_SETTINGS.hudPosYPercent,
+      0,
+      100,
+      false,
+    ),
     vadPauseMs: coerceNumber(raw.vadPauseMs, DEFAULT_SETTINGS.vadPauseMs, 180, 1200, true),
     vadMaxSegmentMs: coerceNumber(
       raw.vadMaxSegmentMs,
@@ -307,6 +332,7 @@ export function sanitizeSettings(raw: unknown): SubPulseSettings {
       8,
       true,
     ),
+    shortcuts: sanitizeShortcuts(raw.shortcuts),
     keys: sanitizeKeys(raw.keys),
   };
 }
@@ -316,6 +342,7 @@ export type TranslationCacheKeyFields = Pick<
   | 'sourceLang'
   | 'targetLang'
   | 'textTranslator'
+  | 'geminiFlashModel'
   | 'promptPreset'
   | 'customSystemPrompt'
   | 'glossaryText'
@@ -331,11 +358,60 @@ export function shouldInvalidateTranslationCache(
     prev.sourceLang !== next.sourceLang ||
     prev.targetLang !== next.targetLang ||
     prev.textTranslator !== next.textTranslator ||
+    prev.geminiFlashModel !== next.geminiFlashModel ||
     prev.promptPreset !== next.promptPreset ||
     prev.customSystemPrompt !== next.customSystemPrompt ||
     prev.glossaryText !== next.glossaryText ||
     prev.autoPageContext !== next.autoPageContext ||
     prev.contextWindowSize !== next.contextWindowSize
+  );
+}
+
+export function areSettingsEqual(a: SubPulseSettings, b: SubPulseSettings): boolean {
+  return (
+    a.enabled === b.enabled &&
+    a.mode === b.mode &&
+    a.sourceLang === b.sourceLang &&
+    a.targetLang === b.targetLang &&
+    a.audioProvider === b.audioProvider &&
+    a.textTranslator === b.textTranslator &&
+    a.bilingual === b.bilingual &&
+    a.hideNativeCaptions === b.hideNativeCaptions &&
+    a.hudVisible === b.hudVisible &&
+    a.hudLocked === b.hudLocked &&
+    a.hudBackdrop === b.hudBackdrop &&
+    a.fontSizePx === b.fontSizePx &&
+    a.hudOpacity === b.hudOpacity &&
+    a.hudAutoFadeMs === b.hudAutoFadeMs &&
+    a.hudPosXPercent === b.hudPosXPercent &&
+    a.hudPosYPercent === b.hudPosYPercent &&
+    a.vadPauseMs === b.vadPauseMs &&
+    a.vadMaxSegmentMs === b.vadMaxSegmentMs &&
+    a.lookaheadSeconds === b.lookaheadSeconds &&
+    a.backpressureMax === b.backpressureMax &&
+    a.muteTabAudio === b.muteTabAudio &&
+    a.uiTheme === b.uiTheme &&
+    a.localHost === b.localHost &&
+    a.localPort === b.localPort &&
+    a.geminiLiveModel === b.geminiLiveModel &&
+    a.geminiFlashModel === b.geminiFlashModel &&
+    a.groqWhisperModel === b.groqWhisperModel &&
+    a.openaiWhisperModel === b.openaiWhisperModel &&
+    a.localWhisperModel === b.localWhisperModel &&
+    a.promptPreset === b.promptPreset &&
+    a.customSystemPrompt === b.customSystemPrompt &&
+    a.glossaryText === b.glossaryText &&
+    a.autoPageContext === b.autoPageContext &&
+    a.contextWindowSize === b.contextWindowSize &&
+    areShortcutsEqual(a.shortcuts, b.shortcuts) &&
+    a.keys.geminiApiKey === b.keys.geminiApiKey &&
+    a.keys.deepgramApiKey === b.keys.deepgramApiKey &&
+    a.keys.groqApiKey === b.keys.groqApiKey &&
+    a.keys.openaiApiKey === b.keys.openaiApiKey &&
+    a.keys.openaiCompatibleBaseUrl === b.keys.openaiCompatibleBaseUrl &&
+    a.keys.openaiCompatibleApiKey === b.keys.openaiCompatibleApiKey &&
+    a.keys.openaiCompatibleModel === b.keys.openaiCompatibleModel &&
+    a.keys.localToken === b.keys.localToken
   );
 }
 
@@ -371,12 +447,19 @@ export async function loadSettings(): Promise<SubPulseSettings> {
 }
 
 export async function saveSettings(
-  patch: Partial<SubPulseSettings> & { keys?: Partial<ApiKeysConfig> },
+  patch: Partial<SubPulseSettings> & {
+    keys?: Partial<ApiKeysConfig>;
+    shortcuts?: Partial<ShortcutMap>;
+  },
 ): Promise<SubPulseSettings> {
   const current = await loadSettings();
   const merged = sanitizeSettings({
     ...current,
     ...patch,
+    shortcuts: {
+      ...current.shortcuts,
+      ...(patch.shortcuts ?? {}),
+    },
     keys: {
       ...current.keys,
       ...(patch.keys ?? {}),

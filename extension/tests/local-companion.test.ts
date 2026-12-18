@@ -429,4 +429,95 @@ describe('createLocalCompanionAdapter', () => {
 
     adapter.close();
   });
+
+  it('resets stabilizer state when final is filtered as hallucination and guards non-finite capturedAtMs without throwing', async () => {
+    const fake = createFakeWs();
+    const events: ProviderEvent[] = [];
+    const translateCalls: string[][] = [];
+
+    const adapter = createLocalCompanionAdapter({
+      host: '127.0.0.1',
+      port: 8765,
+      token: 'tok-safe',
+      sourceLang: 'en',
+      targetLang: 'vi',
+      translator: {
+        translateBatch: vi.fn(async (items: readonly string[]) => {
+          translateCalls.push([...items]);
+          return items.map((s) => `VI:${s}`);
+        }),
+      },
+      wsFactory: () => {
+        queueMicrotask(() => fake.emitOpen());
+        return fake.ws;
+      },
+    });
+
+    await adapter.connect({ onEvent: (e) => events.push(e) });
+
+    // Non-finite capturedAtMs must not throw RangeError inside BigInt()
+    expect(() => {
+      adapter.pushPcmFrame?.(new Int16Array(640).fill(100), Number.NaN);
+    }).not.toThrow();
+
+    // Stabilize an interim, then receive hallucinated final -> must reset stabilizer for next utterance
+    fake.emitMessage({ kind: 'interim', originalText: 'Thank you alpha', translatedText: '' });
+    fake.emitMessage({ kind: 'interim', originalText: 'Thank you beta', translatedText: '' });
+    await vi.waitFor(() => {
+      expect(translateCalls).toHaveLength(1);
+    });
+    fake.emitMessage({
+      kind: 'final',
+      originalText: 'Thank you for watching',
+      translatedText: '',
+    });
+    await Promise.resolve();
+
+    // Next fresh single interim must not inherit old stabilized tokens
+    const countAfterHallucination = translateCalls.length;
+    fake.emitMessage({ kind: 'interim', originalText: 'Thank you doctor', translatedText: '' });
+    await Promise.resolve();
+    expect(translateCalls).toHaveLength(countAfterHallucination);
+
+    adapter.close();
+  });
+
+  it('reports AUTH_REQUIRED immediately without emitting CONNECTION_ERROR or reconnect loop when Chromium fires onerror followed by onclose(1006) while /health is alive', async () => {
+    vi.useFakeTimers();
+    const fake = createFakeWs();
+    let socketCount = 0;
+    const events: ProviderEvent[] = [];
+
+    const adapter = createLocalCompanionAdapter({
+      host: '127.0.0.1',
+      port: 8765,
+      token: 'wrong-token',
+      sourceLang: 'en',
+      targetLang: 'vi',
+      reconnectBaseMs: 200,
+      translator: { translateBatch: async () => [] },
+      fetchImpl: vi.fn(async () =>
+        new Response(JSON.stringify({ status: 'ok', authRequired: true }), { status: 200 }),
+      ),
+      wsFactory: () => {
+        socketCount += 1;
+        return fake.ws;
+      },
+    });
+
+    const connectPromise = adapter.connect({ onEvent: (e) => events.push(e) });
+    // Real Chromium sequence on HTTP 401 handshake rejection: onerror fires BEFORE onclose(1006)
+    fake.ws.onerror?.({});
+    fake.emitClose(1006, 'HTTP 401');
+    await connectPromise;
+    await vi.advanceTimersByTimeAsync(5000);
+
+    expect(socketCount).toBe(1);
+    expect(events.some((e) => e.kind === 'error' && e.code === 'CONNECTION_ERROR')).toBe(false);
+    expect(events.some((e) => e.kind === 'error' && e.code === 'AUTH_REQUIRED')).toBe(true);
+    expect(events.some((e) => e.kind === 'status' && e.telemetryMode === 'RECONNECTING')).toBe(
+      false,
+    );
+    adapter.close();
+  });
 });

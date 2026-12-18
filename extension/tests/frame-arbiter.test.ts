@@ -90,4 +90,37 @@ describe('createFrameArbiter', () => {
 
     expect(afterTop.activeFrameId).toBe(9);
   });
+
+  it('does not let a non-media fullscreen wrapper frame steal HUD from an embedded video iframe and tracks live tab media flags', () => {
+    const arbiter = createFrameArbiter();
+
+    // Child iframe 9 owns active playing video
+    arbiter.updateFrame(40, 9, {
+      hasVideo: true,
+      isPlaying: true,
+      isFullscreen: false,
+      hasSubtitles: true,
+    }, 1000);
+
+    // Top frame 0 fullscreens an outer wrapper div (no direct video/subtitles in frame 0)
+    const decision = arbiter.updateFrame(40, 0, {
+      hasVideo: false,
+      isPlaying: false,
+      isFullscreen: true,
+      hasSubtitles: false,
+    }, 1100);
+
+    expect(decision.activeFrameId).toBe(9);
+    expect(arbiter.getTabMediaFlags(40)).toEqual({
+      hasVideo: true,
+      hasSubtitles: true,
+    });
+
+    // Removing the video iframe drops live tab media flags cleanly to false
+    arbiter.removeFrame(40, 9);
+    expect(arbiter.getTabMediaFlags(40)).toEqual({
+      hasVideo: false,
+      hasSubtitles: false,
+    });
+  });
 });

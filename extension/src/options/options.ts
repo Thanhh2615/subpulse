@@ -6,12 +6,28 @@ import {
   type ModelCacheMap,
   type ModelVendor,
 } from '../providers/model-fetcher';
+import { reloadExtensionSafely } from '../shared/runtime-actions';
 import {
+  SETTINGS_STORAGE_KEY,
+  areSettingsEqual,
   isRecord,
   loadSettings,
   sanitizeSettings,
   saveSettings,
 } from '../shared/settings';
+import {
+  DEFAULT_SHORTCUTS,
+  SHORTCUT_ACTION_META,
+  eventToShortcut,
+  findShortcutConflicts,
+  formatShortcutParts,
+  type ShortcutActionId,
+  type ShortcutMap,
+} from '../shared/shortcuts';
+import {
+  detectMatchingSpeedPreset,
+  getSpeedPresetById,
+} from '../shared/speed-presets';
 import { applyUiThemeMode } from '../shared/theme';
 import type {
   PromptPresetId,
@@ -19,7 +35,11 @@ import type {
   SubPulseSettings,
   UiTheme,
 } from '../shared/types';
-import { testProviderConnection } from './connection-tester';
+import {
+  testProviderConnection,
+  testVendorConnection,
+  type TestableVendor,
+} from './connection-tester';
 import {
   ALL_PICKERS,
   CUSTOM_OPTION_VALUE,
@@ -34,11 +54,14 @@ import {
   type ModelPickerField,
 } from './model-picker';
 import {
+  bindHudPreviewDrag,
+  cancelHudPreviewFadeDemo,
   elById,
   isPromptPresetId,
   setInputValue,
   setSelectValue,
   setTextareaValue,
+  triggerHudPreviewFadeDemo,
   updateHudPreview,
   updatePromptPreview,
 } from './previews';
@@ -122,6 +145,7 @@ function populateForm(settings: SubPulseSettings, cache: ModelCacheMap): void {
   setInputValue('hud-font-px', settings.fontSizePx);
   setInputValue('hud-opacity', settings.hudOpacity);
   setInputValue('hud-fade-ms', settings.hudAutoFadeMs);
+  setInputValue('hud-pos-x', settings.hudPosXPercent);
   setInputValue('hud-pos-y', settings.hudPosYPercent);
   setInputValue('local-host', settings.localHost);
   setInputValue('local-port', settings.localPort);
@@ -146,14 +170,225 @@ function populateForm(settings: SubPulseSettings, cache: ModelCacheMap): void {
   if (providerPill) providerPill.textContent = settings.audioProvider;
 
   applyUiTheme(settings.uiTheme);
+  updatePipelineAndCredentialStatus(settings);
+  updateSpeedPresetUI(settings);
+  updateCompanionUI(settings);
   updateHudPreview();
   updatePromptPreview();
 }
 
-function mergeOptionsDraft(base: SubPulseSettings, activeTheme: UiTheme): SubPulseSettings {
+function updateCompanionUI(draft: SubPulseSettings): void {
+  const cmdEl = document.getElementById('companion-cmd');
+  if (cmdEl) {
+    const safeModel = draft.localWhisperModel.trim() || 'small';
+    cmdEl.textContent = `powershell -ExecutionPolicy Bypass -File .\\companion\\start-companion.ps1 -Model ${safeModel} -Port ${draft.localPort}`;
+  }
+  const activeBadge = document.getElementById('companion-active-engine-badge');
+  const activateBtn = elById('use-local-companion-btn', HTMLButtonElement);
+  const isLocalActive = draft.audioProvider === 'local-companion';
+  if (activeBadge) {
+    activeBadge.textContent = isLocalActive
+      ? 'Đang chọn: Local Companion'
+      : `Engine hiện tại: ${draft.audioProvider}`;
+    activeBadge.className = 'meta-readout';
+    activeBadge.setAttribute('data-tone', isLocalActive ? 'ok' : 'neutral');
+  }
+  if (activateBtn) {
+    activateBtn.disabled = isLocalActive;
+    activateBtn.textContent = isLocalActive
+      ? 'Đã chọn làm Engine mặc định'
+      : 'Chọn Local Companion làm Engine mặc định';
+  }
+}
+
+function updateSpeedPresetUI(draft: SubPulseSettings): void {
+  const matchedId = detectMatchingSpeedPreset({
+    vadPauseMs: draft.vadPauseMs,
+    vadMaxSegmentMs: draft.vadMaxSegmentMs,
+    lookaheadSeconds: draft.lookaheadSeconds,
+    backpressureMax: draft.backpressureMax,
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-speed-preset]').forEach((btn) => {
+    const id = btn.getAttribute('data-speed-preset');
+    const isActive = id === matchedId;
+    btn.setAttribute('data-active', String(isActive));
+    btn.setAttribute('aria-pressed', String(isActive));
+  });
+
+  const badge = document.getElementById('speed-preset-active-badge');
+  if (badge) {
+    if (matchedId === 'custom') {
+      badge.textContent = 'Tùy chỉnh';
+      badge.className = 'meta-readout mono';
+      badge.setAttribute('data-tone', 'neutral');
+    } else {
+      const preset = getSpeedPresetById(matchedId);
+      badge.textContent = preset?.name ?? matchedId;
+      badge.className = 'meta-readout mono';
+      badge.setAttribute('data-tone', 'accent');
+    }
+  }
+
+  const provider = draft.audioProvider;
+  const isVad =
+    provider === 'gemini-audio-vad' ||
+    provider === 'groq-whisper' ||
+    provider === 'openai-whisper';
+  const vadPauseScope = document.getElementById('vad-pause-scope');
+  if (vadPauseScope) {
+    if (provider === 'local-companion') {
+      vadPauseScope.textContent = 'Companion tự dùng VAD nội bộ';
+      vadPauseScope.setAttribute('data-active', 'false');
+    } else if (provider === 'deepgram-live') {
+      vadPauseScope.textContent = 'Đang áp dụng (Deepgram endpointing)';
+      vadPauseScope.setAttribute('data-active', 'true');
+    } else if (provider === 'gemini-live') {
+      vadPauseScope.textContent = 'Đang áp dụng (Gemini Live ≥300ms)';
+      vadPauseScope.setAttribute('data-active', 'true');
+    } else {
+      vadPauseScope.textContent = 'Đang áp dụng (Micro-VAD)';
+      vadPauseScope.setAttribute('data-active', 'true');
+    }
+  }
+
+  const vadMaxScope = document.getElementById('vad-max-scope');
+  if (vadMaxScope) {
+    if (isVad || provider === 'gemini-live') {
+      vadMaxScope.textContent =
+        provider === 'gemini-live' ? 'Đang áp dụng (Turn max ×1.5)' : 'Đang áp dụng (Micro-VAD)';
+      vadMaxScope.setAttribute('data-active', 'true');
+    } else {
+      vadMaxScope.textContent = 'Không dùng cho Engine đang chọn';
+      vadMaxScope.setAttribute('data-active', 'false');
+    }
+  }
+
+  const bpScope = document.getElementById('backpressure-scope');
+  if (bpScope) {
+    if (isVad) {
+      bpScope.textContent = 'Đang áp dụng (Chế độ cắt đoạn VAD)';
+      bpScope.setAttribute('data-active', 'true');
+    } else {
+      bpScope.textContent = 'Chỉ áp dụng cho chế độ cắt đoạn VAD';
+      bpScope.setAttribute('data-active', 'false');
+    }
+  }
+}
+
+function setCredentialStatusTag(
+  selector: string,
+  configured: boolean,
+  prefix = '',
+): void {
+  const el = document.querySelector<HTMLElement>(selector);
+  if (!el) {
+    return;
+  }
+  const baseLabel = configured ? 'Đã điền khóa' : 'Chưa điền';
+  el.textContent = prefix ? `${prefix}: ${baseLabel}` : baseLabel;
+  el.setAttribute('data-configured', String(configured));
+}
+
+function updatePipelineAndCredentialStatus(draft: SubPulseSettings): void {
+  const pill = elById('active-provider-pill', HTMLSpanElement);
+  if (pill) {
+    pill.textContent = draft.audioProvider;
+  }
+
+  const hasGemini = draft.keys.geminiApiKey.trim().length > 0;
+  const hasDeepgram = draft.keys.deepgramApiKey.trim().length > 0;
+  const hasGroq = draft.keys.groqApiKey.trim().length > 0;
+  const hasOpenAi = draft.keys.openaiApiKey.trim().length > 0;
+  const hasCompatBase = draft.keys.openaiCompatibleBaseUrl.trim().length > 0;
+  const isLocalCompat = /127\.0\.0\.1|localhost/i.test(draft.keys.openaiCompatibleBaseUrl);
+  const hasCompatReady =
+    hasCompatBase &&
+    (isLocalCompat || draft.keys.openaiCompatibleApiKey.trim().length > 0);
+  const hasLocalToken = draft.keys.localToken.trim().length > 0;
+
+  setCredentialStatusTag('[data-cred-status="gemini"]', hasGemini);
+  setCredentialStatusTag('[data-cred-status="deepgram"]', hasDeepgram);
+  setCredentialStatusTag('[data-cred-status="groq"]', hasGroq, 'Groq');
+  setCredentialStatusTag('[data-cred-status="openai"]', hasOpenAi, 'OpenAI');
+  setCredentialStatusTag('[data-cred-status="oai-compat"]', hasCompatReady);
+
+  const geminiInUse =
+    draft.audioProvider === 'gemini-live' ||
+    draft.audioProvider === 'gemini-audio-vad' ||
+    draft.textTranslator === 'gemini-flash';
+  const deepgramInUse = draft.audioProvider === 'deepgram-live';
+  const whisperInUse =
+    draft.audioProvider === 'groq-whisper' || draft.audioProvider === 'openai-whisper';
+  const compatInUse = draft.textTranslator === 'openai-compatible';
+
+  const cardStates: ReadonlyArray<readonly [string, boolean]> = [
+    ['gemini', geminiInUse],
+    ['deepgram', deepgramInUse],
+    ['whisper', whisperInUse],
+    ['oai-compat', compatInUse],
+  ];
+  for (const [vendor, inUse] of cardStates) {
+    document
+      .querySelector<HTMLElement>(`.credential-card[data-cred-vendor="${vendor}"]`)
+      ?.setAttribute('data-in-use', String(inUse));
+    document
+      .querySelector<HTMLElement>(`[data-cred-bar="${vendor}"]`)
+      ?.setAttribute('data-tone', inUse ? 'accent' : 'neutral');
+    const badge = document.querySelector<HTMLElement>(`[data-cred-use="${vendor}"]`);
+    if (badge) {
+      badge.hidden = !inUse;
+    }
+  }
+
+  const missing: string[] = [];
+  if (
+    (draft.audioProvider === 'gemini-live' || draft.audioProvider === 'gemini-audio-vad') &&
+    !hasGemini
+  ) {
+    missing.push('Gemini API Key');
+  } else if (draft.audioProvider === 'deepgram-live' && !hasDeepgram) {
+    missing.push('Deepgram API Key');
+  } else if (draft.audioProvider === 'groq-whisper' && !hasGroq) {
+    missing.push('Groq API Key');
+  } else if (draft.audioProvider === 'openai-whisper' && !hasOpenAi) {
+    missing.push('OpenAI API Key');
+  } else if (draft.audioProvider === 'local-companion' && !hasLocalToken) {
+    missing.push('Local Companion Token');
+  }
+
+  if (draft.textTranslator === 'gemini-flash' && !hasGemini && !missing.includes('Gemini API Key')) {
+    missing.push('Gemini API Key');
+  } else if (draft.textTranslator === 'openai-compatible' && !hasCompatReady) {
+    missing.push('OpenAI-Compatible URL/Key');
+  }
+
+  const readiness = document.getElementById('pipeline-readiness');
+  const readinessBar = document.getElementById('pipeline-readiness-bar');
+  const readinessText = document.getElementById('pipeline-readiness-text');
+  const isReady = missing.length === 0;
+  if (readiness) {
+    readiness.setAttribute('data-ready', String(isReady));
+  }
+  if (readinessBar) {
+    readinessBar.setAttribute('data-tone', isReady ? 'ok' : 'warn');
+  }
+  if (readinessText) {
+    readinessText.textContent = isReady
+      ? 'Đường ống đã sẵn sàng'
+      : `Cần điền: ${missing.join(' + ')}`;
+  }
+}
+
+function mergeOptionsDraft(
+  base: SubPulseSettings,
+  activeTheme: UiTheme,
+  draftShortcuts: ShortcutMap,
+): SubPulseSettings {
   return sanitizeSettings({
     ...base,
     uiTheme: activeTheme,
+    shortcuts: { ...draftShortcuts },
     audioProvider: elById('audio-provider', HTMLSelectElement)?.value ?? base.audioProvider,
     textTranslator: elById('text-translator', HTMLSelectElement)?.value ?? base.textTranslator,
     promptPreset: elById('prompt-preset', HTMLSelectElement)?.value ?? base.promptPreset,
@@ -182,6 +417,7 @@ function mergeOptionsDraft(base: SubPulseSettings, activeTheme: UiTheme): SubPul
     fontSizePx: elById('hud-font-px', HTMLInputElement)?.value,
     hudOpacity: elById('hud-opacity', HTMLInputElement)?.value,
     hudAutoFadeMs: elById('hud-fade-ms', HTMLInputElement)?.value,
+    hudPosXPercent: elById('hud-pos-x', HTMLInputElement)?.value,
     hudPosYPercent: elById('hud-pos-y', HTMLInputElement)?.value,
     localHost: elById('local-host', HTMLInputElement)?.value,
     localPort: elById('local-port', HTMLInputElement)?.value,
@@ -243,8 +479,162 @@ async function init(): Promise<void> {
   let settings = await loadSettings();
   let modelCache = await loadModelCache();
   let activeTheme: UiTheme = settings.uiTheme;
+  let draftShortcuts: ShortcutMap = { ...settings.shortcuts };
+  let recordingShortcutId: ShortcutActionId | null = null;
+  let isDirty = false;
+  let saveStatusTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const saveBtn = elById('save-btn', HTMLButtonElement);
+  const saveBtnLabel = elById('save-btn-label', HTMLSpanElement);
+  const saveStatusEl = document.getElementById('save-status');
+  const saveStatusBar = document.getElementById('save-status-bar');
+  const reloadExtBtn = elById('reload-extension-btn', HTMLButtonElement);
+
+  const clearSaveStatusTimer = (): void => {
+    if (saveStatusTimer !== null) {
+      clearTimeout(saveStatusTimer);
+      saveStatusTimer = null;
+    }
+  };
+
+  const renderSaveState = (dirty: boolean, justSaved = false): void => {
+    isDirty = dirty;
+    if (saveBtn) {
+      saveBtn.disabled = !dirty;
+      saveBtn.setAttribute('data-dirty', String(dirty));
+      saveBtn.title = dirty
+        ? 'Có thay đổi chưa lưu (Ctrl+S)'
+        : 'Tất cả cài đặt đã được lưu';
+    }
+    if (saveBtnLabel) {
+      saveBtnLabel.textContent = dirty ? 'Lưu thay đổi' : 'Lưu cài đặt';
+    }
+    if (saveStatusEl) {
+      if (dirty) {
+        clearSaveStatusTimer();
+        saveStatusEl.textContent = 'Chưa lưu thay đổi';
+        saveStatusBar?.setAttribute('data-tone', 'warn');
+      } else if (justSaved) {
+        saveStatusEl.textContent = 'Đã lưu';
+        saveStatusBar?.setAttribute('data-tone', 'ok');
+        clearSaveStatusTimer();
+        saveStatusTimer = setTimeout(() => {
+          saveStatusTimer = null;
+          if (!isDirty) {
+            saveStatusEl.textContent = 'Sẵn sàng';
+            saveStatusBar?.setAttribute('data-tone', 'neutral');
+          }
+        }, 2000);
+      } else if (saveStatusTimer === null) {
+        saveStatusEl.textContent = 'Sẵn sàng';
+        saveStatusBar?.setAttribute('data-tone', 'neutral');
+      }
+    }
+  };
+
+  const renderShortcutsEditor = (): void => {
+    const conflicts = findShortcutConflicts(draftShortcuts);
+    const conflictEntries: string[] = [];
+
+    for (const meta of SHORTCUT_ACTION_META) {
+      const row = document.querySelector<HTMLElement>(`[data-shortcut-row="${meta.id}"]`);
+      const keysHost = document.querySelector<HTMLElement>(`[data-shortcut-keys="${meta.id}"]`);
+      const recordBtn = document.querySelector<HTMLButtonElement>(
+        `[data-shortcut-record="${meta.id}"]`,
+      );
+      const clearBtn = document.querySelector<HTMLButtonElement>(
+        `[data-shortcut-clear="${meta.id}"]`,
+      );
+      const isRecording = recordingShortcutId === meta.id;
+      const hasConflict = Boolean(conflicts[meta.id]?.length);
+      const combo = draftShortcuts[meta.id];
+
+      row?.setAttribute('data-recording', String(isRecording));
+      row?.setAttribute('data-conflict', String(hasConflict));
+      if (recordBtn) {
+        recordBtn.setAttribute('data-recording', String(isRecording));
+        recordBtn.textContent = isRecording ? 'Nhấn tổ hợp...' : 'Đổi phím';
+      }
+      if (clearBtn) {
+        clearBtn.disabled = combo.length === 0;
+      }
+      if (keysHost) {
+        keysHost.textContent = '';
+        const parts = formatShortcutParts(combo);
+        if (parts.length === 0) {
+          const empty = document.createElement('span');
+          empty.className = 'shortcut-empty';
+          empty.textContent = 'Chưa gán';
+          keysHost.appendChild(empty);
+        } else {
+          for (const part of parts) {
+            const kbd = document.createElement('kbd');
+            kbd.className = 'kbd-keycap';
+            kbd.textContent = part;
+            keysHost.appendChild(kbd);
+          }
+        }
+      }
+      if (hasConflict) {
+        conflictEntries.push(`${meta.label} (${combo})`);
+      }
+    }
+
+    const conflictBanner = document.getElementById('shortcut-conflict-banner');
+    if (conflictBanner) {
+      if (conflictEntries.length > 0) {
+        conflictBanner.hidden = false;
+        conflictBanner.textContent = `Phím tắt bị trùng: ${conflictEntries.join(' · ')}. Hãy đổi hoặc xóa một mục để tránh xung đột.`;
+      } else {
+        conflictBanner.hidden = true;
+        conflictBanner.textContent = '';
+      }
+    }
+
+    const recordHint = document.getElementById('shortcut-record-hint');
+    if (recordHint) {
+      if (recordingShortcutId) {
+        const meta = SHORTCUT_ACTION_META.find((m) => m.id === recordingShortcutId);
+        recordHint.hidden = false;
+        recordHint.removeAttribute('data-ok');
+        recordHint.textContent = `Đang ghi phím cho "${meta?.label ?? recordingShortcutId}": Nhấn tổ hợp có Alt / Ctrl / Meta hoặc phím F1–F12. Nhấn Esc để hủy.`;
+      } else if (recordHint.getAttribute('data-ok') !== 'false') {
+        recordHint.hidden = true;
+        recordHint.textContent = '';
+      }
+    }
+  };
+
+  const clearShortcutRecordHint = (): void => {
+    const hint = document.getElementById('shortcut-record-hint');
+    if (hint) {
+      hint.hidden = true;
+      hint.removeAttribute('data-ok');
+      hint.textContent = '';
+    }
+  };
+
+  const cancelShortcutRecording = (): void => {
+    if (recordingShortcutId !== null) {
+      recordingShortcutId = null;
+    }
+    clearShortcutRecordHint();
+    renderShortcutsEditor();
+  };
+
+  const syncDirtyState = (): boolean => {
+    const draft = mergeOptionsDraft(settings, activeTheme, draftShortcuts);
+    updatePipelineAndCredentialStatus(draft);
+    updateSpeedPresetUI(draft);
+    updateCompanionUI(draft);
+    const dirty = !areSettingsEqual(settings, draft);
+    renderSaveState(dirty);
+    return dirty;
+  };
 
   populateForm(settings, modelCache);
+  renderShortcutsEditor();
+  renderSaveState(false);
   switchSection(parseInitialSection());
 
   const sidebar = document.getElementById('sidebar');
@@ -257,6 +647,7 @@ async function init(): Promise<void> {
     btn.addEventListener('click', () => {
       const target = btn.getAttribute('data-section');
       if (isSectionId(target)) {
+        cancelShortcutRecording();
         switchSection(target);
         window.history.replaceState(null, '', `#${target}`);
       }
@@ -272,7 +663,8 @@ async function init(): Promise<void> {
       activeTheme = next;
       applyUiTheme(activeTheme);
       void saveSettings({ uiTheme: activeTheme }).then((saved) => {
-        settings = saved;
+        settings = { ...settings, uiTheme: saved.uiTheme };
+        syncDirtyState();
       });
     });
   });
@@ -300,19 +692,75 @@ async function init(): Promise<void> {
       if (customInput) {
         customInput.hidden = sel.value !== CUSTOM_OPTION_VALUE;
       }
+      syncDirtyState();
     });
   }
+
+  const sheetBody = document.querySelector('.sheet-body');
+  sheetBody?.addEventListener('input', () => {
+    syncDirtyState();
+  });
+  sheetBody?.addEventListener('change', () => {
+    syncDirtyState();
+  });
 
   for (const hudControlId of [
     'hud-backdrop',
     'hud-font-px',
     'hud-opacity',
+    'hud-pos-x',
     'hud-pos-y',
+    'hud-fade-ms',
     'hud-bilingual',
+    'hud-hide-native-cc',
   ]) {
-    document.getElementById(hudControlId)?.addEventListener('input', updateHudPreview);
-    document.getElementById(hudControlId)?.addEventListener('change', updateHudPreview);
+    const isFadeControl = hudControlId === 'hud-fade-ms';
+    const onHudChange = () => updateHudPreview({ restartFadeDemo: isFadeControl });
+    document.getElementById(hudControlId)?.addEventListener('input', onHudChange);
+    document.getElementById(hudControlId)?.addEventListener('change', onHudChange);
   }
+
+  const sliderPairs: ReadonlyArray<readonly [string, string, boolean]> = [
+    ['hud-font-range', 'hud-font-px', false],
+    ['hud-opacity-range', 'hud-opacity', false],
+    ['hud-pos-x-range', 'hud-pos-x', false],
+    ['hud-pos-y-range', 'hud-pos-y', false],
+    ['hud-fade-range', 'hud-fade-ms', true],
+  ];
+  for (const [rangeId, numId, restartFadeDemo] of sliderPairs) {
+    const rangeEl = elById(rangeId, HTMLInputElement);
+    const numEl = elById(numId, HTMLInputElement);
+    if (!rangeEl || !numEl) {
+      continue;
+    }
+    const syncFromSlider = (): void => {
+      numEl.value = rangeEl.value;
+      updateHudPreview({ restartFadeDemo });
+      syncDirtyState();
+    };
+    rangeEl.addEventListener('input', syncFromSlider);
+    rangeEl.addEventListener('change', syncFromSlider);
+  }
+
+  document.getElementById('preview-test-fade-btn')?.addEventListener('click', () => {
+    triggerHudPreviewFadeDemo();
+  });
+  document.getElementById('hud-preview-film')?.addEventListener('pointerenter', () => {
+    cancelHudPreviewFadeDemo();
+  });
+  document.getElementById('preview-reset-pos-btn')?.addEventListener('click', () => {
+    setInputValue('hud-pos-x', 50);
+    setInputValue('hud-pos-y', 84);
+    updateHudPreview();
+    syncDirtyState();
+  });
+
+  const disposePreviewDrag = bindHudPreviewDrag((xPercent, yPercent) => {
+    setInputValue('hud-pos-x', xPercent);
+    setInputValue('hud-pos-y', yPercent);
+    updateHudPreview();
+    syncDirtyState();
+  });
 
   for (const ctxControlId of [
     'prompt-preset',
@@ -333,6 +781,7 @@ async function init(): Promise<void> {
     if (area) {
       area.value = PROMPT_PRESETS[presetId].samplePrompt;
       updatePromptPreview();
+      syncDirtyState();
     }
   });
 
@@ -341,7 +790,23 @@ async function init(): Promise<void> {
     if (area) {
       area.value = '';
       updatePromptPreview();
+      syncDirtyState();
     }
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-speed-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.getAttribute('data-speed-preset') ?? '';
+      const preset = getSpeedPresetById(id);
+      if (!preset) {
+        return;
+      }
+      setInputValue('vad-pause-ms', preset.values.vadPauseMs);
+      setInputValue('vad-max-ms', preset.values.vadMaxSegmentMs);
+      setInputValue('lookahead-sec', preset.values.lookaheadSeconds);
+      setInputValue('backpressure-max', preset.values.backpressureMax);
+      syncDirtyState();
+    });
   });
 
   const audioSel = elById('audio-provider', HTMLSelectElement);
@@ -351,26 +816,164 @@ async function init(): Promise<void> {
   });
 
   const handleSave = async (): Promise<void> => {
+    if (!syncDirtyState()) {
+      return;
+    }
     const latest = await loadSettings();
-    const draft = mergeOptionsDraft(latest, activeTheme);
+    const draft = mergeOptionsDraft(latest, activeTheme, draftShortcuts);
     const saved = await saveSettings(draft);
     settings = saved;
+    draftShortcuts = { ...saved.shortcuts };
+    recordingShortcutId = null;
     populateForm(saved, modelCache);
-    const status = document.getElementById('save-status');
-    const statusBar = document.getElementById('save-status-bar');
-    if (status) {
-      status.textContent = 'Đã lưu';
-      statusBar?.setAttribute('data-tone', 'ok');
-      setTimeout(() => {
-        status.textContent = 'Sẵn sàng';
-        statusBar?.setAttribute('data-tone', 'accent');
-      }, 2000);
-    }
+    renderShortcutsEditor();
+    renderSaveState(false, true);
   };
 
-  document.getElementById('save-btn')?.addEventListener('click', () => {
+  saveBtn?.addEventListener('click', () => {
     void handleSave();
   });
+
+  reloadExtBtn?.addEventListener('click', () => {
+    reloadExtBtn.disabled = true;
+    void reloadExtensionSafely();
+  });
+
+  const onKeyDown = (ev: KeyboardEvent): void => {
+    if (recordingShortcutId) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (ev.code === 'Escape' || ev.key === 'Escape') {
+        cancelShortcutRecording();
+        return;
+      }
+      const captured = eventToShortcut(ev);
+      if (!captured) {
+        if (
+          ev.key !== 'Control' &&
+          ev.key !== 'Alt' &&
+          ev.key !== 'Shift' &&
+          ev.key !== 'Meta'
+        ) {
+          showFeedback(
+            'shortcut-record-hint',
+            false,
+            'Phím tắt cần kèm phím bổ trợ (Alt / Ctrl / Meta) hoặc dùng phím F1–F12. Nhấn Esc để hủy.',
+          );
+        }
+        return;
+      }
+      draftShortcuts = { ...draftShortcuts, [recordingShortcutId]: captured };
+      cancelShortcutRecording();
+      syncDirtyState();
+      return;
+    }
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
+      ev.preventDefault();
+      if (isDirty) {
+        void handleSave();
+      }
+    }
+  };
+  window.addEventListener('keydown', onKeyDown, true);
+
+  for (const meta of SHORTCUT_ACTION_META) {
+    document
+      .querySelector<HTMLButtonElement>(`[data-shortcut-record="${meta.id}"]`)
+      ?.addEventListener('click', () => {
+        recordingShortcutId = recordingShortcutId === meta.id ? null : meta.id;
+        const hint = document.getElementById('shortcut-record-hint');
+        if (hint) {
+          hint.removeAttribute('data-ok');
+        }
+        renderShortcutsEditor();
+      });
+
+    document
+      .querySelector<HTMLButtonElement>(`[data-shortcut-clear="${meta.id}"]`)
+      ?.addEventListener('click', () => {
+        draftShortcuts = { ...draftShortcuts, [meta.id]: '' };
+        cancelShortcutRecording();
+        syncDirtyState();
+      });
+  }
+
+  document.getElementById('reset-shortcuts-btn')?.addEventListener('click', () => {
+    draftShortcuts = { ...DEFAULT_SHORTCUTS };
+    cancelShortcutRecording();
+    syncDirtyState();
+  });
+
+  document.getElementById('open-chrome-shortcuts-btn')?.addEventListener('click', () => {
+    void chrome.tabs?.create?.({ url: 'chrome://extensions/shortcuts' });
+  });
+
+  const onHashChange = (): void => {
+    cancelShortcutRecording();
+    switchSection(parseInitialSection());
+  };
+  window.addEventListener('hashchange', onHashChange);
+  const onWindowBlur = (): void => {
+    if (recordingShortcutId !== null) {
+      cancelShortcutRecording();
+    }
+  };
+  window.addEventListener('blur', onWindowBlur);
+
+  const onBeforeUnload = (ev: BeforeUnloadEvent): void => {
+    if (isDirty) {
+      ev.preventDefault();
+      ev.returnValue = '';
+    }
+  };
+  window.addEventListener('beforeunload', onBeforeUnload);
+
+  const onStorageChanged = (
+    changes: Record<string, chrome.storage.StorageChange>,
+    areaName: string,
+  ): void => {
+    if (areaName !== 'local' || !(SETTINGS_STORAGE_KEY in changes)) {
+      return;
+    }
+    const nextRaw = changes[SETTINGS_STORAGE_KEY]?.newValue;
+    if (!nextRaw) {
+      return;
+    }
+    const next = sanitizeSettings(nextRaw);
+    if (!isDirty) {
+      settings = next;
+      activeTheme = next.uiTheme;
+      draftShortcuts = { ...next.shortcuts };
+      populateForm(settings, modelCache);
+      renderShortcutsEditor();
+      renderSaveState(false);
+    } else if (next.uiTheme !== activeTheme) {
+      activeTheme = next.uiTheme;
+      settings = { ...settings, uiTheme: next.uiTheme };
+      applyUiTheme(activeTheme);
+      syncDirtyState();
+    }
+  };
+  chrome.storage?.onChanged?.addListener?.(onStorageChanged);
+
+  window.addEventListener(
+    'unload',
+    () => {
+      clearSaveStatusTimer();
+      if (copyFeedbackTimer !== null) {
+        clearTimeout(copyFeedbackTimer);
+        copyFeedbackTimer = null;
+      }
+      cancelHudPreviewFadeDemo();
+      disposePreviewDrag();
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('hashchange', onHashChange);
+      window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      chrome.storage?.onChanged?.removeListener?.(onStorageChanged);
+    },
+    { once: true },
+  );
 
   const runFetch = async (
     vendor: ModelVendor,
@@ -384,7 +987,7 @@ async function init(): Promise<void> {
     showFeedback(statusId, null, 'Đang tải danh sách model...');
 
     const latest = await loadSettings();
-    const draft = mergeOptionsDraft(latest, activeTheme);
+    const draft = mergeOptionsDraft(latest, activeTheme, draftShortcuts);
     const result = await fetchProviderModels(vendor, draft);
 
     if (btn) btn.disabled = false;
@@ -402,6 +1005,7 @@ async function init(): Promise<void> {
       const current = currentValues[idx] ?? '';
       populateModelSelect(field, modelCache, current, true);
     });
+    syncDirtyState();
     showFeedback(
       statusId,
       true,
@@ -457,18 +1061,17 @@ async function init(): Promise<void> {
     );
   });
 
-  const runConnTest = (resultElId: string, forceCompanion = false): void => {
-    const latestDraft = mergeOptionsDraft(settings, activeTheme);
-    const targetSettings = forceCompanion
-      ? { ...latestDraft, audioProvider: 'local-companion' as const }
-      : latestDraft;
+  const runConnTest = (resultElId: string): void => {
+    const latestDraft = mergeOptionsDraft(settings, activeTheme, draftShortcuts);
+    const btn = elById('test-conn-btn', HTMLButtonElement);
     const out = document.getElementById(resultElId);
+    if (btn) btn.disabled = true;
     if (out) {
       out.hidden = false;
       out.removeAttribute('data-ok');
       out.textContent = 'Đang kiểm tra kết nối...';
     }
-    void testProviderConnection(targetSettings)
+    void testProviderConnection(latestDraft)
       .then((res) => {
         if (out) {
           out.setAttribute('data-ok', String(res.ok));
@@ -481,8 +1084,52 @@ async function init(): Promise<void> {
           out.textContent =
             err instanceof Error ? err.message : 'Lỗi kiểm tra kết nối';
         }
+      })
+      .finally(() => {
+        if (btn) btn.disabled = false;
       });
   };
+
+  const runVendorTest = (
+    vendor: TestableVendor,
+    buttonId: string,
+    statusId: string,
+  ): void => {
+    const btn = elById(buttonId, HTMLButtonElement);
+    if (btn) btn.disabled = true;
+    showFeedback(statusId, null, 'Đang kiểm tra kết nối...');
+    const latestDraft = mergeOptionsDraft(settings, activeTheme, draftShortcuts);
+    void testVendorConnection(vendor, latestDraft)
+      .then((res) => {
+        showFeedback(statusId, res.ok, res.message);
+      })
+      .catch((err: unknown) => {
+        showFeedback(
+          statusId,
+          false,
+          err instanceof Error ? err.message : 'Lỗi kiểm tra kết nối',
+        );
+      })
+      .finally(() => {
+        if (btn) btn.disabled = false;
+      });
+  };
+
+  document.getElementById('test-gemini-btn')?.addEventListener('click', () => {
+    runVendorTest('gemini', 'test-gemini-btn', 'fetch-gemini-status');
+  });
+  document.getElementById('test-oai-compat-btn')?.addEventListener('click', () => {
+    runVendorTest('openai-compatible', 'test-oai-compat-btn', 'fetch-oai-compat-status');
+  });
+  document.getElementById('test-groq-btn')?.addEventListener('click', () => {
+    runVendorTest('groq', 'test-groq-btn', 'fetch-whisper-status');
+  });
+  document.getElementById('test-openai-btn')?.addEventListener('click', () => {
+    runVendorTest('openai', 'test-openai-btn', 'fetch-whisper-status');
+  });
+  document.getElementById('test-deepgram-btn')?.addEventListener('click', () => {
+    runVendorTest('deepgram', 'test-deepgram-btn', 'test-deepgram-status');
+  });
 
   document.getElementById('test-conn-btn')?.addEventListener('click', () => {
     runConnTest('test-conn-result');
@@ -492,17 +1139,34 @@ async function init(): Promise<void> {
     runConnTest('test-conn-result');
   });
   document.getElementById('test-companion-btn')?.addEventListener('click', () => {
-    runConnTest('test-companion-status', true);
+    runVendorTest('local-companion', 'test-companion-btn', 'test-companion-status');
   });
 
+  let copyFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
   document.getElementById('copy-companion-cmd')?.addEventListener('click', () => {
     const cmdText =
       document.getElementById('companion-cmd')?.textContent ?? '';
+    const feedbackEl = document.getElementById('copy-companion-feedback');
     if (cmdText) {
       void navigator.clipboard?.writeText(cmdText).then(() => {
-        showFeedback('test-companion-status', true, 'Đã sao chép lệnh khởi chạy');
+        if (feedbackEl) {
+          feedbackEl.hidden = false;
+          feedbackEl.textContent = 'Đã sao chép';
+          if (copyFeedbackTimer !== null) {
+            clearTimeout(copyFeedbackTimer);
+          }
+          copyFeedbackTimer = setTimeout(() => {
+            copyFeedbackTimer = null;
+            feedbackEl.hidden = true;
+          }, 2000);
+        }
       });
     }
+  });
+
+  document.getElementById('use-local-companion-btn')?.addEventListener('click', () => {
+    setSelectValue('audio-provider', 'local-companion');
+    syncDirtyState();
   });
 
   document

@@ -12,6 +12,11 @@ export interface ArbiterDecision {
   readonly tabFrames: readonly number[];
 }
 
+export interface TabMediaFlags {
+  readonly hasVideo: boolean;
+  readonly hasSubtitles: boolean;
+}
+
 export interface FrameArbiter {
   updateFrame(
     tabId: number,
@@ -22,6 +27,7 @@ export interface FrameArbiter {
   removeFrame(tabId: number, frameId: number): ArbiterDecision;
   removeTab(tabId: number): void;
   getActiveFrameId(tabId: number): number | null;
+  getTabMediaFlags(tabId: number): TabMediaFlags;
 }
 
 function selectActiveFrame(frames: Map<number, StoredFrameState>): number | null {
@@ -30,9 +36,10 @@ function selectActiveFrame(frames: Map<number, StoredFrameState>): number | null
     return null;
   }
 
-  const fullscreenFrames = candidates.filter((f) => f.isFullscreen);
-  if (fullscreenFrames.length > 0) {
-    fullscreenFrames.sort((a, b) => {
+  const mediaCandidates = candidates.filter((f) => f.hasVideo || f.hasSubtitles);
+  const fullscreenMedia = mediaCandidates.filter((f) => f.isFullscreen);
+  if (fullscreenMedia.length > 0) {
+    fullscreenMedia.sort((a, b) => {
       // Child player iframe entering fullscreen owns HUD ahead of outer top frame wrapper
       if (a.frameId === 0 && b.frameId !== 0) {
         return 1;
@@ -45,11 +52,15 @@ function selectActiveFrame(frames: Map<number, StoredFrameState>): number | null
       }
       return a.frameId - b.frameId;
     });
-    return fullscreenFrames[0]?.frameId ?? null;
+    return fullscreenMedia[0]?.frameId ?? null;
   }
 
-  const mediaCandidates = candidates.filter((f) => f.hasVideo || f.hasSubtitles);
   if (mediaCandidates.length === 0) {
+    const fullscreenAny = candidates.filter((f) => f.isFullscreen);
+    if (fullscreenAny.length > 0) {
+      fullscreenAny.sort((a, b) => b.fullscreenEnteredAt - a.fullscreenEnteredAt || a.frameId - b.frameId);
+      return fullscreenAny[0]?.frameId ?? null;
+    }
     return null;
   }
 
@@ -77,16 +88,20 @@ export function createFrameArbiter(): FrameArbiter {
   const activeByTab = new Map<number, number | null>();
 
   function recompute(tabId: number): ArbiterDecision {
-    const frames = tabMaps.get(tabId) ?? new Map<number, StoredFrameState>();
+    const frames = tabMaps.get(tabId);
     const previousFrameId = activeByTab.get(tabId) ?? null;
-    const nextFrameId = selectActiveFrame(frames);
-    activeByTab.set(tabId, nextFrameId);
+    const nextFrameId = frames ? selectActiveFrame(frames) : null;
+    if (!frames || frames.size === 0) {
+      activeByTab.delete(tabId);
+    } else {
+      activeByTab.set(tabId, nextFrameId);
+    }
 
     return {
       activeFrameId: nextFrameId,
       previousFrameId,
       changed: nextFrameId !== previousFrameId,
-      tabFrames: Array.from(frames.keys()),
+      tabFrames: frames ? Array.from(frames.keys()) : [],
     };
   }
 
@@ -137,6 +152,24 @@ export function createFrameArbiter(): FrameArbiter {
 
     getActiveFrameId(tabId: number): number | null {
       return activeByTab.get(tabId) ?? null;
+    },
+
+    getTabMediaFlags(tabId: number): TabMediaFlags {
+      const frames = tabMaps.get(tabId);
+      if (!frames || frames.size === 0) {
+        return { hasVideo: false, hasSubtitles: false };
+      }
+      let hasVideo = false;
+      let hasSubtitles = false;
+      for (const frame of frames.values()) {
+        if (frame.hasVideo) {
+          hasVideo = true;
+        }
+        if (frame.hasSubtitles) {
+          hasSubtitles = true;
+        }
+      }
+      return { hasVideo, hasSubtitles };
     },
   };
 }

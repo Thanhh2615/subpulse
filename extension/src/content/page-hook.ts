@@ -10,9 +10,9 @@
   const MAX_REPLAY_BUFFER = 12;
   const MAX_RESOURCE_SCANS_PER_PAGE = 4;
   const NON_SUBTITLE_ASSET_RE =
-    /\.(?:m?js|css|wasm|png|jpe?g|webp|gif|svg|woff2?|ico)(\b|[?#]|$)/i;
+    /\.(?:m?js|css|wasm|png|jpe?g|webp|gif|svg|woff2?|ico|mp4|m4s|m4a|m4v|ts|webm|mp3|aac|ogg|opus|flac|mkv|avi|mov)(\b|[?#]|$)/i;
   const NON_SUBTITLE_MIME_RE =
-    /javascript|ecmascript|text\/css|image\/|font\//i;
+    /javascript|ecmascript|text\/css|image\/|font\/|video\/|audio\/|application\/octet-stream/i;
   const URL_SUBTITLE_RE =
     /\.(vtt|srt|ttml|dfxp|m3u8)(\b|[?#]|$)|timedtext|subtitle|captions?|fmt=json3/i;
   const MIME_SUBTITLE_RE =
@@ -50,12 +50,30 @@
     return URL_SUBTITLE_RE.test(url) || MIME_SUBTITLE_RE.test(contentType);
   }
 
+  function normalizeNavigationKey(rawHref: string): string {
+    try {
+      const parsed = new URL(rawHref);
+      parsed.hash = '';
+      if (parsed.searchParams.has('v')) {
+        parsed.searchParams.delete('t');
+      }
+      return parsed.href;
+    } catch {
+      return rawHref;
+    }
+  }
+
+  let lastKnownNavKey = normalizeNavigationKey(lastKnownHref);
+
   function handlePotentialNavigation(): void {
     const nextHref = window.location.href;
-    if (nextHref === lastKnownHref) {
+    const nextNavKey = normalizeNavigationKey(nextHref);
+    if (nextHref === lastKnownHref || nextNavKey === lastKnownNavKey) {
+      lastKnownHref = nextHref;
       return;
     }
     lastKnownHref = nextHref;
+    lastKnownNavKey = nextNavKey;
     replayBuffer.length = 0;
     seenResourceUrls.clear();
     resourceScansOnPage = 0;
@@ -108,6 +126,20 @@
     if (!isRecord(playerResp)) {
       return;
     }
+    const videoDetails = playerResp.videoDetails;
+    const playerVideoId =
+      isRecord(videoDetails) && typeof videoDetails.videoId === 'string'
+        ? videoDetails.videoId.trim()
+        : '';
+    let urlVideoId = '';
+    try {
+      urlVideoId = new URL(window.location.href).searchParams.get('v')?.trim() ?? '';
+    } catch {
+      urlVideoId = '';
+    }
+    if (playerVideoId && urlVideoId && playerVideoId !== urlVideoId) {
+      return;
+    }
     const captions = playerResp.captions;
     if (!isRecord(captions)) {
       return;
@@ -153,15 +185,16 @@
       return;
     }
 
-    const startHref = window.location.href;
+    const startNavKey = normalizeNavigationKey(window.location.href);
     inFlightProbeUrl = targetUrl;
     void origFetch(targetUrl)
       .then((response) =>
         consumeSubtitleResponseIfSamePage(
           response,
           targetUrl,
-          startHref,
+          startNavKey,
           'application/json',
+          false,
           false,
         ),
       )
@@ -176,11 +209,12 @@
   async function consumeSubtitleResponseIfSamePage(
     response: Response,
     fallbackUrl: string,
-    startHref: string,
+    startNavKey: string,
     defaultContentType: string,
     requireSubtitleMatch: boolean,
+    shouldClone = true,
   ): Promise<void> {
-    if (!response.ok || window.location.href !== startHref) {
+    if (!response.ok || normalizeNavigationKey(window.location.href) !== startNavKey) {
       return;
     }
     const contentType = response.headers.get('content-type') ?? defaultContentType;
@@ -188,8 +222,8 @@
     if (requireSubtitleMatch && !looksLikeSubtitleRequest(finalUrl, contentType)) {
       return;
     }
-    const body = await readResponseTextCapped(response);
-    if (body && window.location.href === startHref) {
+    const body = await readResponseTextCapped(response, shouldClone);
+    if (body && normalizeNavigationKey(window.location.href) === startNavKey) {
       postSubtitlePayload(finalUrl, contentType, body);
     }
   }
@@ -216,6 +250,7 @@
 
   async function readResponseTextCapped(
     response: Response,
+    shouldClone = true,
   ): Promise<string | null> {
     const contentLengthHeader = response.headers.get('content-length');
     if (contentLengthHeader !== null) {
@@ -225,13 +260,13 @@
       }
     }
 
-    const cloned = response.clone();
-    if (cloned.body === null) {
-      const body = await cloned.text();
+    const readable = shouldClone ? response.clone() : response;
+    if (readable.body === null) {
+      const body = await readable.text();
       return body.length > MAX_BODY_CHARS ? null : body;
     }
 
-    const reader = cloned.body.getReader();
+    const reader = readable.body.getReader();
     const decoder = new TextDecoder();
     const chunks: string[] = [];
     let totalChars = 0;
@@ -280,10 +315,11 @@
             ? input.href
             : input.url;
 
-      const fetchPromise = origFetch.call(this, input, init);
+      const startNavKey = normalizeNavigationKey(window.location.href);
+      const fetchPromise = origFetch.call(window, input, init);
       void fetchPromise
         .then(async (response) => {
-          if (!response.ok) {
+          if (!response.ok || normalizeNavigationKey(window.location.href) !== startNavKey) {
             return;
           }
           const contentType = response.headers.get('content-type') ?? '';
@@ -295,8 +331,8 @@
           if (reqUrl) {
             seenResourceUrls.add(reqUrl);
           }
-          const body = await readResponseTextCapped(response);
-          if (body) {
+          const body = await readResponseTextCapped(response, true);
+          if (body && normalizeNavigationKey(window.location.href) === startNavKey) {
             postSubtitlePayload(finalUrl, contentType, body);
           }
         })
@@ -314,7 +350,11 @@
     xhr: XMLHttpRequest,
     url: string,
     contentType: string,
+    startNavKey: string,
   ): void {
+    if (normalizeNavigationKey(window.location.href) !== startNavKey) {
+      return;
+    }
     if (xhr.responseType === '' || xhr.responseType === 'text') {
       if (typeof xhr.responseText === 'string') {
         postSubtitlePayload(url, contentType, xhr.responseText);
@@ -343,16 +383,23 @@
       return;
     }
     if (xhr.responseType === 'arraybuffer') {
-      if (xhr.response instanceof ArrayBuffer) {
+      if (xhr.response instanceof ArrayBuffer && xhr.response.byteLength <= MAX_BODY_CHARS) {
         const decoded = new TextDecoder().decode(new Uint8Array(xhr.response));
         postSubtitlePayload(url, contentType, decoded);
       }
       return;
     }
     if (xhr.responseType === 'blob' && xhr.response instanceof Blob) {
+      if (xhr.response.size > MAX_BODY_CHARS) {
+        return;
+      }
       void xhr.response
         .text()
-        .then((txt) => postSubtitlePayload(url, contentType, txt))
+        .then((txt) => {
+          if (normalizeNavigationKey(window.location.href) === startNavKey) {
+            postSubtitlePayload(url, contentType, txt);
+          }
+        })
         .catch(() => {});
     }
   }
@@ -379,10 +426,15 @@
     body?: Document | XMLHttpRequestBodyInit | null,
   ): void {
     const reqUrl = xhrMeta.get(this) ?? '';
+    const startNavKey = normalizeNavigationKey(window.location.href);
     this.addEventListener(
       'load',
       () => {
-        if (this.status < 200 || this.status >= 300) {
+        if (
+          this.status < 200 ||
+          this.status >= 300 ||
+          normalizeNavigationKey(window.location.href) !== startNavKey
+        ) {
           return;
         }
         const contentType = this.getResponseHeader('content-type') ?? '';
@@ -394,7 +446,7 @@
         if (reqUrl) {
           seenResourceUrls.add(reqUrl);
         }
-        readXhrSubtitleBody(this, finalUrl, contentType);
+        readXhrSubtitleBody(this, finalUrl, contentType, startNavKey);
       },
       { once: true },
     );
@@ -430,13 +482,13 @@
     if (!looksLikeSubtitleRequest(rawUrl, '') || typeof origFetch !== 'function') {
       return;
     }
-    const startHref = window.location.href;
+    const startNavKey = normalizeNavigationKey(window.location.href);
     seenResourceUrls.add(rawUrl);
     resourceScansOnPage += 1;
 
     void origFetch(rawUrl, { credentials: 'same-origin' })
       .then((response) =>
-        consumeSubtitleResponseIfSamePage(response, rawUrl, startHref, '', true),
+        consumeSubtitleResponseIfSamePage(response, rawUrl, startNavKey, '', true, false),
       )
       .catch(() => {});
   }

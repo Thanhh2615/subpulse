@@ -294,4 +294,34 @@ describe('createGeminiAudioVadAdapter', () => {
     await adapter20.processVadSegment?.(makeSegment(300, 800));
     expect(capturedGenConfigs[2]).not.toHaveProperty('thinkingConfig');
   });
+
+  it('preserves valid multi-word translation when original CJK utterance is a single character', async () => {
+    const events: ProviderEvent[] = [];
+    const adapter = createGeminiAudioVadAdapter({
+      apiKey: 'gm-audio-key',
+      model: 'gemini-2.5-flash',
+      sourceLang: 'zh',
+      targetLang: 'vi',
+      fetchImpl: vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                finishReason: 'STOP',
+                content: {
+                  parts: [{ text: '{"original":"好","translated":"Được rồi"}' }],
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      ),
+    });
+
+    await adapter.connect({ onEvent: (e) => events.push(e) });
+    await adapter.processVadSegment?.(makeSegment(500, 800));
+
+    expect(events.some((e) => e.kind === 'final' && e.translatedText === 'Được rồi')).toBe(true);
+  });
 });

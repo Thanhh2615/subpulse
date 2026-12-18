@@ -465,4 +465,64 @@ describe('createLookaheadScheduler', () => {
       expect(translateBatch).toHaveBeenCalledTimes(3);
     });
   });
+
+  it('prevents stale aborted generation from deleting newer generation inFlightIndices and keeps sequential lookahead chaining within horizon', async () => {
+    const cues: SubtitleCue[] = Array.from({ length: 8 }, (_, i) => ({
+      startSec: i * 3,
+      endSec: i * 3 + 2.5,
+      text: `Cue ${i}`,
+    }));
+
+    const gen1Deferred = makeDeferred<string[]>();
+    const gen2Deferred = makeDeferred<string[]>();
+    let callCount = 0;
+
+    const translateBatch = vi.fn((items: readonly string[]) => {
+      callCount += 1;
+      if (callCount === 1) {
+        return gen1Deferred.promise;
+      }
+      if (callCount === 2) {
+        return gen2Deferred.promise;
+      }
+      return Promise.resolve(items.map((s) => `VI:${s}`));
+    });
+
+    const scheduler = createLookaheadScheduler({
+      translateBatch,
+      lookaheadSeconds: 30,
+      batchSize: 4,
+      contextSize: 2,
+    });
+
+    // Gen 1 starts batch for Cue 0..3
+    scheduler.setCues(cues, 0);
+    expect(translateBatch).toHaveBeenCalledTimes(1);
+
+    // Clear triggers Gen 2 immediately for the SAME indices 0..3
+    scheduler.clearTranslations();
+    expect(translateBatch).toHaveBeenCalledTimes(2);
+
+    // Now stale Gen 1 finishes late — it MUST NOT clear Gen 2's inFlightIndices!
+    gen1Deferred.resolve(['STALE_0', 'STALE_1', 'STALE_2', 'STALE_3']);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Playback tick while Gen 2 is still in flight MUST NOT launch duplicate call #3 for Cue 0..3
+    scheduler.updatePlaybackTime(1);
+    expect(translateBatch).toHaveBeenCalledTimes(2);
+
+    // When Gen 2 completes, sequential lookahead (concurrency=1) automatically chains batch for Cue 4..7 within 30s horizon
+    gen2Deferred.resolve(['VI:Cue 0', 'VI:Cue 1', 'VI:Cue 2', 'VI:Cue 3']);
+    await vi.waitFor(() => {
+      expect(scheduler.updatePlaybackTime(13)?.translatedText).toBe('VI:Cue 4');
+    });
+
+    // After dispose(), further updatePlaybackTime calls do not schedule new translations
+    const callsBeforeDispose = translateBatch.mock.calls.length;
+    scheduler.dispose();
+    scheduler.clearTranslations();
+    scheduler.updatePlaybackTime(20);
+    expect(translateBatch).toHaveBeenCalledTimes(callsBeforeDispose);
+  });
 });
