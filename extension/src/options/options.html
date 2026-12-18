@@ -15,7 +15,7 @@
             <img src="icons/icon-32.png" alt="SubPulse" class="brand-mark" width="24" height="24" />
             <span class="navlabel">SubPulse</span>
           </div>
-          <span class="appversion mono">1.1.0</span>
+          <span class="appversion mono">1.2.0</span>
           <button
             id="rail-toggle"
             type="button"
@@ -106,6 +106,16 @@
               <path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8" />
             </svg>
             <span class="navlabel">Phím tắt</span>
+          </button>
+
+          <button type="button" class="navitem" data-section="updates">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+            <span class="navlabel">Cập nhật</span>
+            <span id="nav-update-dot" class="nav-update-dot" aria-hidden="true" hidden></span>
           </button>
         </nav>
 
@@ -1093,6 +1103,81 @@
                     </button>
                   </div>
                 </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Panel 6: Software Updates -->
+          <section class="panel-view" data-panel="updates">
+            <div class="workbench-split split-updates">
+              <div class="section-block panel-surface">
+                <div class="section-head">
+                  <div>
+                    <h2>Cập nhật SubPulse</h2>
+                    <p class="section-note">Kiểm tra bản phát hành mới trên GitHub Releases và cập nhật 1-click có xác thực SHA-256</p>
+                  </div>
+                  <span id="update-status-badge" class="meta-readout" data-tone="neutral">Chưa kiểm tra</span>
+                </div>
+
+                <div class="update-panel-body">
+                  <div class="update-version-grid">
+                    <div class="update-version-card panel-subtle">
+                      <span class="cred-label">Phiên bản đang cài</span>
+                      <strong id="update-current-version" class="update-version-val mono">v1.2.0</strong>
+                    </div>
+                    <div class="update-version-card panel-subtle">
+                      <span class="cred-label">Phiên bản mới nhất</span>
+                      <strong id="update-latest-version" class="update-version-val mono">—</strong>
+                    </div>
+                  </div>
+
+                  <div class="update-actions-row">
+                    <button
+                      id="apply-update-btn"
+                      type="button"
+                      class="btn update-apply-btn"
+                      data-available="false"
+                      disabled
+                    >
+                      Đã ở bản mới nhất
+                    </button>
+                    <button id="check-update-btn" type="button" class="btn">
+                      Kiểm tra cập nhật
+                    </button>
+                    <button id="download-update-zip-btn" type="button" class="btn" hidden>
+                      Tải gói ZIP
+                    </button>
+                    <button id="open-companion-setup-btn" type="button" class="btn" hidden>
+                      Mở thiết lập Companion
+                    </button>
+                  </div>
+
+                  <div id="update-action-status" class="inline-feedback" hidden></div>
+
+                  <ul class="guide-list">
+                    <li>Khi <strong>Local Companion</strong> đang chạy, nút <strong>Cập nhật</strong> tự động tìm thư mục unpacked SubPulse, tải gói ZIP, kiểm tra <code>SHA256SUMS.txt</code>, ghi đè an toàn (có rollback nếu lỗi) rồi tự nạp lại extension.</li>
+                    <li>Nếu chưa bật Companion, bạn có thể bấm <strong>Tải gói ZIP</strong> từ GitHub Releases rồi giải nén đè vào thư mục cài đặt và bấm <strong>Tải lại extension</strong>.</li>
+                  </ul>
+                </div>
+              </div>
+
+              <div class="section-block panel-surface sticky-pane">
+                <div class="section-head">
+                  <div>
+                    <h2 id="update-release-title">Ghi chú phát hành</h2>
+                    <p class="section-note">Nội dung thay đổi từ GitHub Releases chính thức</p>
+                  </div>
+                  <a
+                    id="update-release-link"
+                    class="btn sm"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    hidden
+                  >
+                    Mở trên GitHub
+                  </a>
+                </div>
+                <pre id="update-release-notes" class="update-notes-box">Bấm "Kiểm tra cập nhật" để xem phiên bản và ghi chú phát hành mới nhất.</pre>
               </div>
             </div>
           </section>

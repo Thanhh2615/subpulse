@@ -381,3 +381,61 @@ body {
   text-decoration: underline;
   color: var(--text-1);
 }
+
+.update-banner {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  gap: 6px;
+}
+
+.update-banner[hidden] {
+  display: none;
+}
+
+.update-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.update-banner-copy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.update-banner-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.update-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.update-banner-status {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-2);
+}
+
+.update-banner-status[data-tone='warn'] {
+  color: var(--warn-text);
+}
+
+.update-banner-status[data-tone='ok'] {
+  color: var(--ok-text);
+}
+
+.update-banner-status[hidden] {
+  display: none;
+}

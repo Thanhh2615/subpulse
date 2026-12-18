@@ -49,6 +49,7 @@ python -m subpulse_companion --host 127.0.0.1 --port 8765 --model small --device
 | `--model` | `small` | `tiny`, `base`, `small`, `medium`, `large-v3-turbo`, `large-v3`, `distil-large-v3` | First run downloads CTranslate2 weights |
 | `--device` | `auto` | `auto`, `cuda`, `cpu` | Selects CUDA `int8_float16` when GPU is available, else CPU `int8` |
 | `--token` | Auto-generated | Non-empty string | Overrides token persisted in `companion_token.txt` |
+| `--extension-dir` | Auto-detected | Local folder path | Optional explicit unpacked SubPulse directory override for portable browsers |
 
 ---
 
@@ -57,6 +58,7 @@ python -m subpulse_companion --host 127.0.0.1 --port 8765 --model small --device
 - **Authentication:** Every WebSocket handshake must supply a valid token via `?token=...` query parameter or `Authorization: Bearer ...` header (`hmac.compare_digest`), and an allowed `Origin` header (`chrome-extension://`, `moz-extension://`, or empty non-browser client).
 - **Audio Packet Format (`protocol.py`):** Binary WebSocket frames containing an 8-byte little-endian `uint64` timestamp header followed by `16 kHz` signed `Int16` mono PCM payload.
 - **Hallucination Filtering (`server.py`, `engine.py`):** Runs `condition_on_previous_text=False`, Silero VAD verification (with automatic RMS energy fallback), n-gram repetition loop suppression, and known multilingual Whisper hallucination phrase filtering.
+- **Verified One-Click Extension Updater (`updater.py`, `/ws/update`):** Accepts only authenticated `chrome-extension://<32-char a-p>` connections, auto-discovers the unpacked SubPulse folder from Chromium profile `Preferences`/`Secure Preferences` or Chromium path-hash matching (failing closed on Web Store directories, symlinks, invalid manifests, or ambiguous matches), fetches `SHA256SUMS.txt` and `.zip` strictly from trusted GitHub HTTPS hosts, blocks zip-slip entries, and installs with backup/rollback.
 
 ---
 

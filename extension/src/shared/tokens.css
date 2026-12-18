@@ -530,6 +530,10 @@ textarea {
   color: var(--bad-text);
 }
 
+[hidden] {
+  display: none !important;
+}
+
 .hidden {
   display: none !important;
 }

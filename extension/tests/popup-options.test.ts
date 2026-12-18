@@ -1125,4 +1125,221 @@ describe('Popup & Options UI behavior regressions', () => {
     });
     expect(whisperStatus?.textContent).toContain('Groq API Key hợp lệ');
   });
+
+  it('shows Popup update banner only when a newer release exists and offers direct ZIP fallback when Companion is offline', async () => {
+    mountBodyFromHtml(popupHtmlRaw);
+
+    const stored: Record<string, unknown> = {
+      [SETTINGS_STORAGE_KEY]: {
+        ...DEFAULT_SETTINGS,
+        keys: { ...DEFAULT_SETTINGS.keys, localToken: 'tok-popup' },
+      },
+    };
+    const createdTabs: Array<{ url?: string }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new Error('Companion offline');
+      }),
+    );
+
+    Reflect.set(globalThis, 'chrome', {
+      storage: {
+        local: {
+          get: vi.fn(async (key: string) => ({ [key]: stored[key] })),
+          set: vi.fn(async (patch: Record<string, unknown>) => {
+            Object.assign(stored, patch);
+          }),
+        },
+        onChanged: {
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+        },
+      },
+      tabs: {
+        query: vi.fn(async () => [{ id: 12 }]),
+        create: vi.fn(async (opts: { url?: string }) => {
+          createdTabs.push(opts);
+          return {};
+        }),
+      },
+      runtime: {
+        getManifest: () => ({ version: '1.1.0' }),
+        getURL: (p: string) => `chrome-extension://test/${p}`,
+        openOptionsPage: vi.fn(async () => {}),
+        reload: vi.fn(),
+        sendMessage: vi.fn(async (msg: unknown) => {
+          if (typeof msg === 'object' && msg !== null && 'type' in msg && msg.type === 'GET_UPDATE_STATUS') {
+            return {
+              currentVersion: '1.1.0',
+              latestVersion: '1.2.0',
+              hasUpdate: true,
+              releaseName: 'SubPulse v1.2.0',
+              releaseUrl: 'https://github.com/Thanhh2615/subpulse/releases/tag/v1.2.0',
+              releaseNotes: 'Added one-click updater',
+              publishedAt: '2026-12-18T10:00:00Z',
+              zipAssetName: 'subpulse-extension-v1.2.0.zip',
+              zipDownloadUrl:
+                'https://github.com/Thanhh2615/subpulse/releases/download/v1.2.0/subpulse-extension-v1.2.0.zip',
+              checksumUrl:
+                'https://github.com/Thanhh2615/subpulse/releases/download/v1.2.0/SHA256SUMS.txt',
+              checkedAtMs: Date.now(),
+              error: null,
+            };
+          }
+          return {
+            tabId: 12,
+            capturing: false,
+            activeFrameId: 0,
+            telemetryMode: 'IDLE',
+            latencyMs: null,
+            hasSubtitles: false,
+            hasVideo: true,
+            lastError: null,
+          };
+        }),
+      },
+    });
+
+    await import('../src/popup/popup');
+
+    const banner = document.getElementById('update-banner');
+    const updateBtn = document.getElementById('popup-update-btn') as HTMLButtonElement | null;
+    const downloadBtn = document.getElementById('popup-update-download-btn') as HTMLButtonElement | null;
+    const statusEl = document.getElementById('popup-update-status');
+
+    await vi.waitFor(() => {
+      expect(banner?.hidden).toBe(false);
+    });
+    expect(banner?.textContent).toContain('1.2.0');
+    expect(updateBtn).not.toBeNull();
+
+    updateBtn!.click();
+    await vi.waitFor(() => {
+      expect(statusEl?.hidden).toBe(false);
+      expect(downloadBtn?.hidden).toBe(false);
+    });
+    expect(statusEl?.textContent).toContain('Companion');
+
+    downloadBtn!.click();
+    await vi.waitFor(() => {
+      expect(createdTabs.some((t) => t.url?.includes('subpulse-extension-v1.2.0.zip'))).toBe(true);
+    });
+  });
+
+  it('supports manual update check and changelog display in Options Updates section', async () => {
+    mountBodyFromHtml(optionsHtmlRaw);
+
+    const stored: Record<string, unknown> = {
+      [SETTINGS_STORAGE_KEY]: { ...DEFAULT_SETTINGS },
+    };
+    const sentMessages: unknown[] = [];
+
+    Reflect.set(globalThis, 'chrome', {
+      storage: {
+        local: {
+          get: vi.fn(async (key: string) => ({ [key]: stored[key] })),
+          set: vi.fn(async (patch: Record<string, unknown>) => {
+            Object.assign(stored, patch);
+          }),
+        },
+        onChanged: {
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+        },
+      },
+      tabs: {
+        create: vi.fn(async () => ({})),
+      },
+      runtime: {
+        getManifest: () => ({ version: '1.1.0' }),
+        getURL: (p: string) => `chrome-extension://test/${p}`,
+        reload: vi.fn(),
+        sendMessage: vi.fn(async (msg: unknown) => {
+          sentMessages.push(msg);
+          if (typeof msg === 'object' && msg !== null && 'type' in msg) {
+            if (msg.type === 'GET_UPDATE_STATUS') {
+              return {
+                currentVersion: '1.1.0',
+                latestVersion: '1.1.0',
+                hasUpdate: false,
+                releaseName: 'SubPulse v1.1.0',
+                releaseUrl: 'https://github.com/Thanhh2615/subpulse/releases/tag/v1.1.0',
+                releaseNotes: 'Initial 1.1.0 notes',
+                publishedAt: '2026-12-18T09:00:00Z',
+                zipAssetName: 'subpulse-extension-v1.1.0.zip',
+                zipDownloadUrl:
+                  'https://github.com/Thanhh2615/subpulse/releases/download/v1.1.0/subpulse-extension-v1.1.0.zip',
+                checksumUrl:
+                  'https://github.com/Thanhh2615/subpulse/releases/download/v1.1.0/SHA256SUMS.txt',
+                checkedAtMs: Date.now(),
+                error: null,
+              };
+            }
+            if (msg.type === 'CHECK_FOR_UPDATES') {
+              return {
+                currentVersion: '1.1.0',
+                latestVersion: '1.2.0',
+                hasUpdate: true,
+                releaseName: 'SubPulse v1.2.0',
+                releaseUrl: 'https://github.com/Thanhh2615/subpulse/releases/tag/v1.2.0',
+                releaseNotes: '- One-click Companion update\n- SHA-256 verification',
+                publishedAt: '2026-12-18T10:00:00Z',
+                zipAssetName: 'subpulse-extension-v1.2.0.zip',
+                zipDownloadUrl:
+                  'https://github.com/Thanhh2615/subpulse/releases/download/v1.2.0/subpulse-extension-v1.2.0.zip',
+                checksumUrl:
+                  'https://github.com/Thanhh2615/subpulse/releases/download/v1.2.0/SHA256SUMS.txt',
+                checkedAtMs: Date.now(),
+                error: null,
+              };
+            }
+          }
+          return { ok: true };
+        }),
+      },
+    });
+
+    await import('../src/options/options');
+
+    const checkBtn = document.getElementById('check-update-btn') as HTMLButtonElement | null;
+    const applyBtn = document.getElementById('apply-update-btn') as HTMLButtonElement | null;
+    const downloadBtn = document.getElementById('download-update-zip-btn') as HTMLButtonElement | null;
+    const setupBtn = document.getElementById('open-companion-setup-btn') as HTMLButtonElement | null;
+    const notesEl = document.getElementById('update-release-notes');
+    const latestEl = document.getElementById('update-latest-version');
+
+    expect(checkBtn).not.toBeNull();
+    expect(applyBtn).not.toBeNull();
+
+    await vi.waitFor(() => {
+      expect(latestEl?.textContent).toContain('1.1.0');
+    });
+    expect(applyBtn?.disabled).toBe(true);
+    expect(applyBtn?.getAttribute('data-available')).toBe('false');
+    expect(applyBtn?.textContent).not.toContain('v1.1.0');
+    expect(downloadBtn?.hidden).toBe(true);
+    expect(setupBtn?.hidden).toBe(true);
+
+    checkBtn!.click();
+    await vi.waitFor(() => {
+      expect(latestEl?.textContent).toContain('1.2.0');
+      expect(applyBtn?.disabled).toBe(false);
+    });
+    expect(applyBtn?.getAttribute('data-available')).toBe('true');
+    expect(applyBtn?.textContent).toContain('v1.2.0');
+    expect(downloadBtn?.hidden).toBe(false);
+    expect(notesEl?.textContent).toContain('SHA-256 verification');
+    expect(
+      sentMessages.some(
+        (m) =>
+          typeof m === 'object' &&
+          m !== null &&
+          'type' in m &&
+          m.type === 'CHECK_FOR_UPDATES' &&
+          'force' in m &&
+          m.force === true,
+      ),
+    ).toBe(true);
+  });
 });

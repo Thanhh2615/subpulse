@@ -6,6 +6,10 @@ import {
   type ModelCacheMap,
   type ModelVendor,
 } from '../providers/model-fetcher';
+import {
+  openVerifiedReleaseDownloadUtil,
+  runCompanionOneClickUpdateService,
+} from '../shared/companion-updater';
 import { reloadExtensionSafely } from '../shared/runtime-actions';
 import {
   SETTINGS_STORAGE_KEY,
@@ -34,7 +38,12 @@ import type {
   RuntimeMessage,
   SubPulseSettings,
   UiTheme,
+  UpdateStatusSnapshot,
 } from '../shared/types';
+import {
+  isTrustedGithubReleaseUrlUtil,
+  isUpdateStatusSnapshotUtil,
+} from '../shared/update-service';
 import {
   testProviderConnection,
   testVendorConnection,
@@ -66,7 +75,14 @@ import {
   updatePromptPreview,
 } from './previews';
 
-type SectionId = 'engines' | 'context' | 'hud' | 'latency' | 'companion' | 'shortcuts';
+type SectionId =
+  | 'engines'
+  | 'context'
+  | 'hud'
+  | 'latency'
+  | 'companion'
+  | 'shortcuts'
+  | 'updates';
 
 interface SectionMeta {
   readonly title: string;
@@ -98,6 +114,10 @@ const SECTION_META: Readonly<Record<SectionId, SectionMeta>> = {
     title: 'Phím tắt',
     sub: 'Điều khiển HUD nhanh ngay trong lúc xem phim',
   },
+  updates: {
+    title: 'Cập nhật phiên bản',
+    sub: 'Kiểm tra GitHub Releases và cập nhật 1-click có xác thực SHA-256',
+  },
 };
 
 function isSectionId(value: string | null): value is SectionId {
@@ -107,7 +127,8 @@ function isSectionId(value: string | null): value is SectionId {
     value === 'hud' ||
     value === 'latency' ||
     value === 'companion' ||
-    value === 'shortcuts'
+    value === 'shortcuts' ||
+    value === 'updates'
   );
 }
 
@@ -1206,6 +1227,235 @@ async function init(): Promise<void> {
           if (btn) btn.disabled = false;
         });
     });
+
+  // Updates workbench panel & sidebar notification dot
+  const navUpdateDot = document.getElementById('nav-update-dot');
+  const updateStatusBadge = document.getElementById('update-status-badge');
+  const updateCurrentVersionEl = document.getElementById('update-current-version');
+  const updateLatestVersionEl = document.getElementById('update-latest-version');
+  const checkUpdateBtn = elById('check-update-btn', HTMLButtonElement);
+  const applyUpdateBtn = elById('apply-update-btn', HTMLButtonElement);
+  const downloadUpdateZipBtn = elById('download-update-zip-btn', HTMLButtonElement);
+  const openCompanionSetupBtn = elById('open-companion-setup-btn', HTMLButtonElement);
+  const updateReleaseTitleEl = document.getElementById('update-release-title');
+  const updateReleaseLinkEl = elById('update-release-link', HTMLAnchorElement);
+  const updateReleaseNotesEl = document.getElementById('update-release-notes');
+
+  let latestUpdateSnapshot: UpdateStatusSnapshot | null = null;
+  let updateActionRunning = false;
+
+  const manifestVersion =
+    typeof chrome !== 'undefined' && typeof chrome.runtime?.getManifest === 'function'
+      ? chrome.runtime.getManifest().version
+      : '1.2.0';
+  if (updateCurrentVersionEl) {
+    updateCurrentVersionEl.textContent = `v${manifestVersion}`;
+  }
+
+  const renderUpdateSnapshot = (snapshot: UpdateStatusSnapshot | null): void => {
+    latestUpdateSnapshot = snapshot;
+    if (!snapshot) {
+      return;
+    }
+    if (updateCurrentVersionEl) {
+      updateCurrentVersionEl.textContent = `v${snapshot.currentVersion}`;
+    }
+    if (updateLatestVersionEl) {
+      updateLatestVersionEl.textContent = snapshot.latestVersion
+        ? `v${snapshot.latestVersion}`
+        : '—';
+    }
+    if (navUpdateDot) {
+      navUpdateDot.hidden = !snapshot.hasUpdate;
+    }
+    if (applyUpdateBtn) {
+      applyUpdateBtn.setAttribute('data-available', String(snapshot.hasUpdate));
+      applyUpdateBtn.disabled = !snapshot.hasUpdate || updateActionRunning;
+      applyUpdateBtn.textContent =
+        snapshot.hasUpdate && snapshot.latestVersion
+          ? `Cập nhật lên v${snapshot.latestVersion}`
+          : 'Đã ở bản mới nhất';
+    }
+    if (openCompanionSetupBtn && !snapshot.hasUpdate) {
+      openCompanionSetupBtn.hidden = true;
+    }
+    if (downloadUpdateZipBtn) {
+      const hasTrustedDownload = Boolean(
+        (snapshot.zipDownloadUrl && isTrustedGithubReleaseUrlUtil(snapshot.zipDownloadUrl)) ||
+          (snapshot.releaseUrl && isTrustedGithubReleaseUrlUtil(snapshot.releaseUrl)),
+      );
+      downloadUpdateZipBtn.hidden = !snapshot.hasUpdate || !hasTrustedDownload;
+    }
+    if (updateStatusBadge) {
+      if (snapshot.hasUpdate && snapshot.latestVersion) {
+        updateStatusBadge.setAttribute('data-tone', 'accent');
+        updateStatusBadge.textContent = `Có bản mới v${snapshot.latestVersion}`;
+      } else if (snapshot.error) {
+        updateStatusBadge.setAttribute('data-tone', 'warn');
+        updateStatusBadge.textContent = 'Lỗi kiểm tra';
+      } else if (snapshot.latestVersion) {
+        updateStatusBadge.setAttribute('data-tone', 'ok');
+        updateStatusBadge.textContent = 'Đang dùng bản mới nhất';
+      } else {
+        updateStatusBadge.setAttribute('data-tone', 'neutral');
+        updateStatusBadge.textContent = 'Chưa kiểm tra';
+      }
+    }
+    if (updateReleaseTitleEl) {
+      updateReleaseTitleEl.textContent = snapshot.releaseName || 'Ghi chú phát hành';
+    }
+    if (updateReleaseLinkEl) {
+      if (snapshot.releaseUrl && isTrustedGithubReleaseUrlUtil(snapshot.releaseUrl)) {
+        updateReleaseLinkEl.href = snapshot.releaseUrl;
+        updateReleaseLinkEl.hidden = false;
+      } else {
+        updateReleaseLinkEl.removeAttribute('href');
+        updateReleaseLinkEl.hidden = true;
+      }
+    }
+    if (updateReleaseNotesEl) {
+      updateReleaseNotesEl.textContent =
+        snapshot.releaseNotes.trim() ||
+        'Không có ghi chú phát hành chi tiết cho phiên bản này.';
+    }
+    if (snapshot.error) {
+      showFeedback('update-action-status', false, snapshot.error);
+    }
+  };
+
+  const requestUpdateStatus = (force: boolean): void => {
+    if (checkUpdateBtn) {
+      checkUpdateBtn.disabled = true;
+      checkUpdateBtn.textContent = 'Đang kiểm tra...';
+    }
+    if (force) {
+      showFeedback('update-action-status', null, 'Đang kiểm tra bản mới trên GitHub Releases...');
+    }
+    const msg: RuntimeMessage = force
+      ? { type: 'CHECK_FOR_UPDATES', force: true }
+      : { type: 'GET_UPDATE_STATUS' };
+    void chrome.runtime
+      .sendMessage(msg)
+      .then((resp: unknown) => {
+        if (!isUpdateStatusSnapshotUtil(resp)) {
+          if (force) {
+            showFeedback(
+              'update-action-status',
+              false,
+              'Không nhận được phản hồi trạng thái cập nhật từ Service Worker.',
+            );
+          }
+          return;
+        }
+        renderUpdateSnapshot(resp);
+        if (force && !resp.error) {
+          showFeedback(
+            'update-action-status',
+            true,
+            resp.hasUpdate && resp.latestVersion
+              ? `Đã phát hiện SubPulse v${resp.latestVersion}. Bấm "Cập nhật lên v${resp.latestVersion}" để cài đặt.`
+              : `Bạn đang sử dụng phiên bản mới nhất (v${resp.currentVersion}).`,
+          );
+        }
+      })
+      .catch(() => {
+        if (force) {
+          showFeedback(
+            'update-action-status',
+            false,
+            'Không thể kết nối Service Worker để kiểm tra bản cập nhật.',
+          );
+        }
+      })
+      .finally(() => {
+        if (checkUpdateBtn && !updateActionRunning) {
+          checkUpdateBtn.disabled = false;
+          checkUpdateBtn.textContent = 'Kiểm tra cập nhật';
+        }
+      });
+  };
+
+  document.querySelector('.appversion')?.addEventListener('click', () => {
+    cancelShortcutRecording();
+    switchSection('updates');
+    window.history.replaceState(null, '', '#updates');
+  });
+
+  checkUpdateBtn?.addEventListener('click', () => {
+    requestUpdateStatus(true);
+  });
+
+  downloadUpdateZipBtn?.addEventListener('click', () => {
+    void openVerifiedReleaseDownloadUtil(latestUpdateSnapshot);
+  });
+
+  openCompanionSetupBtn?.addEventListener('click', () => {
+    cancelShortcutRecording();
+    switchSection('companion');
+    window.history.replaceState(null, '', '#companion');
+  });
+
+  applyUpdateBtn?.addEventListener('click', () => {
+    if (updateActionRunning || !latestUpdateSnapshot?.hasUpdate) {
+      return;
+    }
+    updateActionRunning = true;
+    applyUpdateBtn.disabled = true;
+    if (checkUpdateBtn) {
+      checkUpdateBtn.disabled = true;
+    }
+    if (openCompanionSetupBtn) {
+      openCompanionSetupBtn.hidden = true;
+    }
+    showFeedback('update-action-status', null, 'Đang kiểm tra kết nối Local Companion...');
+    const latestDraft = mergeOptionsDraft(settings, activeTheme, draftShortcuts);
+
+    void runCompanionOneClickUpdateService(latestDraft, {
+      onProgress: (stageText) => {
+        showFeedback('update-action-status', null, stageText);
+      },
+    })
+      .then((outcome) => {
+        if (outcome.status === 'updated') {
+          showFeedback('update-action-status', true, outcome.message);
+          return;
+        }
+        showFeedback('update-action-status', false, outcome.message);
+        if (downloadUpdateZipBtn && latestUpdateSnapshot) {
+          downloadUpdateZipBtn.hidden = false;
+        }
+        if (
+          openCompanionSetupBtn &&
+          outcome.status === 'fallback_needed' &&
+          (outcome.reason === 'offline' ||
+            outcome.reason === 'missing_token' ||
+            outcome.reason === 'auth_failed' ||
+            outcome.reason === 'outdated_companion')
+        ) {
+          openCompanionSetupBtn.hidden = false;
+        }
+      })
+      .catch(() => {
+        showFeedback(
+          'update-action-status',
+          false,
+          'Không thể cập nhật tự động. Bạn có thể bấm "Tải gói ZIP" để cài đặt thủ công.',
+        );
+        if (downloadUpdateZipBtn && latestUpdateSnapshot) {
+          downloadUpdateZipBtn.hidden = false;
+        }
+      })
+      .finally(() => {
+        updateActionRunning = false;
+        applyUpdateBtn.disabled = !Boolean(latestUpdateSnapshot?.hasUpdate);
+        if (checkUpdateBtn) {
+          checkUpdateBtn.disabled = false;
+          checkUpdateBtn.textContent = 'Kiểm tra cập nhật';
+        }
+      });
+  });
+
+  requestUpdateStatus(false);
 }
 
 void init();

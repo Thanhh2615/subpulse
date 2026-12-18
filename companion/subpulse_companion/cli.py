@@ -3,6 +3,7 @@ import asyncio
 import os
 from pathlib import Path
 import secrets
+from typing import Optional
 
 from .engine import FasterWhisperEngine
 from .server import start_companion_server
@@ -30,12 +31,22 @@ def load_or_create_token(explicit_token: str = "") -> str:
 
 
 async def _run_forever(
-    *, host: str, port: int, token: str, model: str, device: str
+    *,
+    host: str,
+    port: int,
+    token: str,
+    model: str,
+    device: str,
+    extension_dir: Optional[Path] = None,
 ) -> None:
     engine = FasterWhisperEngine(model_name=model, device=device)
     try:
         handle = await start_companion_server(
-            host=host, port=port, token=token, engine=engine
+            host=host,
+            port=port,
+            token=token,
+            engine=engine,
+            extension_dir=extension_dir,
         )
     except OSError as exc:
         print(
@@ -68,9 +79,11 @@ def main() -> None:
     parser.add_argument("--model", default="small")
     parser.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
     parser.add_argument("--token", default="")
+    parser.add_argument("--extension-dir", default="")
     args = parser.parse_args()
 
     token = load_or_create_token(args.token)
+    extension_dir = Path(args.extension_dir).expanduser() if args.extension_dir.strip() else None
     try:
         asyncio.run(
             _run_forever(
@@ -79,6 +92,7 @@ def main() -> None:
                 token=token,
                 model=args.model,
                 device=args.device,
+                extension_dir=extension_dir,
             )
         )
     except KeyboardInterrupt:

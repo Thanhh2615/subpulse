@@ -12,12 +12,14 @@ import {
   toContentSettingsSnapshot,
 } from '../shared/settings';
 import type { RuntimeMessage, VodProcessWindowResponse } from '../shared/types';
+import { createUpdateCheckService } from '../shared/update-service';
 import { createBackgroundController } from './controller';
 import { createIndexedDbTranslationCache } from './translation-cache';
 import { createVodHeaderRuleService } from './vod-header-rules';
 
 const translationCache = createIndexedDbTranslationCache({ maxEntries: 4000 });
 const vodHeaderRules = createVodHeaderRuleService();
+const updateCheckService = createUpdateCheckService();
 
 let offscreenCreating: Promise<void> | null = null;
 
@@ -553,6 +555,20 @@ chrome.runtime.onMessage.addListener((rawMessage: unknown, sender, sendResponse)
           sendResponse(resp);
         })
         .catch(() => sendResponse({ ok: false }));
+      return true;
+
+    case 'GET_UPDATE_STATUS':
+      void updateCheckService
+        .getStatus()
+        .then((status) => sendResponse(status))
+        .catch(() => sendResponse(null));
+      return true;
+
+    case 'CHECK_FOR_UPDATES':
+      void updateCheckService
+        .checkForUpdates({ force: rawMessage.force === true })
+        .then((status) => sendResponse(status))
+        .catch(() => sendResponse(null));
       return true;
 
     default:

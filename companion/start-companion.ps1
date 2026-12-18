@@ -5,6 +5,7 @@ param(
   [int]$Port = 8765,
   [ValidateSet("auto", "cuda", "cpu")]
   [string]$Device = "auto",
+  [string]$ExtensionDir = "",
   [switch]$Reinstall
 )
 
@@ -86,6 +87,16 @@ function Find-CompatiblePython {
   return $null
 }
 
+$ResolvedExtensionDir = ""
+if (-not [string]::IsNullOrWhiteSpace($ExtensionDir)) {
+  $trimmedExtDir = $ExtensionDir.Trim()
+  if ([System.IO.Path]::IsPathRooted($trimmedExtDir)) {
+    $ResolvedExtensionDir = [System.IO.Path]::GetFullPath($trimmedExtDir)
+  } else {
+    $ResolvedExtensionDir = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).ProviderPath $trimmedExtDir))
+  }
+}
+
 Push-Location -LiteralPath $CompanionDir
 try {
   Write-Host "[SubPulse:Companion] Working directory: $CompanionDir"
@@ -159,8 +170,12 @@ try {
   Write-Host "[SubPulse:Companion] [3/3] Starting server on ws://127.0.0.1:$Port/ws/stream (model=$Model, device=$Device)..."
   Write-Host "[SubPulse:Companion] Note: First run downloads Whisper weights (500MB-3GB) and may take 1-3 minutes before printing Auth token."
 
+  $companionArgs = @("-m", "subpulse_companion", "--host", "127.0.0.1", "--port", "$Port", "--model", $Model, "--device", $Device)
+  if (-not [string]::IsNullOrWhiteSpace($ResolvedExtensionDir)) {
+    $companionArgs += @("--extension-dir", $ResolvedExtensionDir)
+  }
   $runRc = Invoke-NativeChecked {
-    & $VenvPy -m subpulse_companion --host 127.0.0.1 --port $Port --model $Model --device $Device
+    & $VenvPy @companionArgs
   }
   exit $runRc
 } finally {

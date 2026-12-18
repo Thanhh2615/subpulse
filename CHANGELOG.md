@@ -2,6 +2,16 @@
 
 All notable changes to **SubPulse** are documented in this file.
 
+## [1.2.0] - 2026-12-18
+
+### Added
+- **In-App GitHub Release Update Checker (`update-service.ts`, `service-worker.ts`):** Automatically checks `Thanhh2615/subpulse` latest GitHub Releases with strict SemVer comparison, 30-minute `chrome.storage.local` caching, automatic post-upgrade cache normalization, trusted HTTPS release URL allowlisting, and graceful offline / rate-limit (`403`/`429`) handling.
+- **One-Click Verified Companion Updater (`updater.py`, `/ws/update`, `companion-updater.ts`):** Adds authenticated `ws://127.0.0.1:<port>/ws/update` (`chrome-extension://<32-char a-p>` origin + constant-time Bearer token + single update lock) and `/health` capability discovery (`version`, `capabilities: ["stream", "update"]`). Automatically locates the unpacked SubPulse folder from Chromium-family profile `Preferences`/`Secure Preferences` or Chromium path-hash matching (plus optional `--extension-dir` / `-ExtensionDir`), verifies `SHA256SUMS.txt`, blocks zip-slip/symlinks/downgrades, installs with backup/rollback, and reloads the extension cleanly.
+- **Popup Update Banner & Options Updates Section (`#updates`):** Compact Popup notification banner shown only when a newer release exists, full Options **Cập nhật** workbench panel displaying current/latest versions, release notes, manual check button, one-click update progress, and direct verified `.zip` fallback when Local Companion is offline.
+
+### Fixed
+- **Global `[hidden]` Enforcement (`tokens.css`):** Added `[hidden] { display: none !important; }` so buttons with `display: inline-flex` properly respect the HTML `hidden` attribute across Popup and Options.
+
 ## [1.1.0] - 2026-12-18
 
 ### Added

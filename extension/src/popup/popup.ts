@@ -1,3 +1,7 @@
+import {
+  openVerifiedReleaseDownloadUtil,
+  runCompanionOneClickUpdateService,
+} from '../shared/companion-updater';
 import { reloadExtensionSafely } from '../shared/runtime-actions';
 import {
   SETTINGS_STORAGE_KEY,
@@ -14,7 +18,9 @@ import type {
   SubPulseSettings,
   TabStatusResponse,
   UiTheme,
+  UpdateStatusSnapshot,
 } from '../shared/types';
+import { isUpdateStatusSnapshotUtil } from '../shared/update-service';
 
 function byId<T extends Element>(id: string, ctor: new () => T): T | null {
   const el = document.getElementById(id);
@@ -297,8 +303,107 @@ async function init(): Promise<void> {
   const optionsIconBtn = byId('open-options-icon', HTMLButtonElement);
   const reloadExtBtn = byId('reload-extension-btn', HTMLButtonElement);
   const changeModelBtn = byId('change-model-btn', HTMLButtonElement);
+  const updateBanner = document.getElementById('update-banner');
+  const popupUpdateTitle = byId('popup-update-title', HTMLSpanElement);
+  const popupUpdateBtn = byId('popup-update-btn', HTMLButtonElement);
+  const popupUpdateDownloadBtn = byId('popup-update-download-btn', HTMLButtonElement);
+  const popupUpdateDetailsBtn = byId('popup-update-details-btn', HTMLButtonElement);
+  const popupUpdateStatus = byId('popup-update-status', HTMLDivElement);
 
   renderSettings(settings, true);
+
+  let latestUpdateSnapshot: UpdateStatusSnapshot | null = null;
+  let updateInProgress = false;
+
+  const renderUpdateBanner = (snapshot: UpdateStatusSnapshot | null): void => {
+    latestUpdateSnapshot = snapshot;
+    if (!updateBanner) {
+      return;
+    }
+    if (!snapshot || !snapshot.hasUpdate || !snapshot.latestVersion) {
+      updateBanner.hidden = true;
+      return;
+    }
+    updateBanner.hidden = false;
+    if (popupUpdateTitle) {
+      popupUpdateTitle.textContent = `Đã có bản v${snapshot.latestVersion}`;
+    }
+  };
+
+  const setPopupUpdateStatus = (
+    text: string | null,
+    tone: 'neutral' | 'warn' | 'ok' = 'neutral',
+  ): void => {
+    if (!popupUpdateStatus) {
+      return;
+    }
+    if (!text) {
+      popupUpdateStatus.hidden = true;
+      popupUpdateStatus.textContent = '';
+      popupUpdateStatus.removeAttribute('data-tone');
+      return;
+    }
+    popupUpdateStatus.hidden = false;
+    popupUpdateStatus.setAttribute('data-tone', tone);
+    popupUpdateStatus.textContent = text;
+  };
+
+  void chrome.runtime
+    .sendMessage({ type: 'GET_UPDATE_STATUS' } satisfies RuntimeMessage)
+    .then((resp: unknown) => {
+      if (isUpdateStatusSnapshotUtil(resp)) {
+        renderUpdateBanner(resp);
+      }
+    })
+    .catch(() => {});
+
+  popupUpdateDetailsBtn?.addEventListener('click', () => {
+    openOptionsSection('#updates');
+  });
+
+  popupUpdateDownloadBtn?.addEventListener('click', () => {
+    void openVerifiedReleaseDownloadUtil(latestUpdateSnapshot);
+  });
+
+  popupUpdateBtn?.addEventListener('click', () => {
+    if (updateInProgress || !latestUpdateSnapshot?.hasUpdate) {
+      return;
+    }
+    updateInProgress = true;
+    popupUpdateBtn.disabled = true;
+    popupUpdateBtn.textContent = 'Đang cập nhật...';
+    setPopupUpdateStatus('Đang kiểm tra kết nối Local Companion...', 'neutral');
+
+    void runCompanionOneClickUpdateService(settings, {
+      onProgress: (stageText) => {
+        setPopupUpdateStatus(stageText, 'neutral');
+      },
+    })
+      .then((outcome) => {
+        if (outcome.status === 'updated') {
+          setPopupUpdateStatus(outcome.message, 'ok');
+          return;
+        }
+        setPopupUpdateStatus(outcome.message, 'warn');
+        if (popupUpdateDownloadBtn) {
+          popupUpdateDownloadBtn.hidden = false;
+        }
+      })
+      .catch(() => {
+        setPopupUpdateStatus(
+          'Không thể hoàn tất cập nhật tự động. Bạn có thể tải gói ZIP trực tiếp.',
+          'warn',
+        );
+        if (popupUpdateDownloadBtn) {
+          popupUpdateDownloadBtn.hidden = false;
+        }
+      })
+      .finally(() => {
+        updateInProgress = false;
+        popupUpdateBtn.disabled = false;
+        popupUpdateBtn.textContent = 'Cập nhật';
+      });
+  });
 
   let captureActionPending = false;
   let followUpRefreshTimer: ReturnType<typeof setTimeout> | null = null;

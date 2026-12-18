@@ -248,5 +248,151 @@ async def test_companion_health_endpoint_reports_model_and_device_without_leakin
         assert payload["device"] == "cpu-mock"
         assert payload["computeType"] == "int8"
         assert payload["authRequired"] is True
+        assert isinstance(payload["version"], str) and payload["version"]
+        assert "stream" in payload["capabilities"]
+        assert "update" in payload["capabilities"]
+    finally:
+        await handle.close()
+
+
+@pytest.mark.asyncio
+async def test_companion_ws_update_enforces_auth_streams_progress_and_blocks_concurrency():
+    from subpulse_companion.updater import UpdateResult
+
+    engine = FakeTranscriptionEngine(reply_text="OK")
+    valid_ext_id = "d" * 32
+    valid_origin = f"chrome-extension://{valid_ext_id}"
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def fake_update_runner(extension_id: str, on_progress):
+        assert extension_id == valid_ext_id
+        on_progress("locating", "Locating extension")
+        started.set()
+        await gate.wait()
+        on_progress("downloading", "Downloading release")
+        on_progress("verifying", "Verifying SHA-256")
+        on_progress("installing", "Installing files")
+        return UpdateResult(version="1.2.0", target_dir="mock-dir")
+
+    handle = await start_companion_server(
+        host="127.0.0.1",
+        port=0,
+        token="secret-update-token",
+        engine=engine,
+        update_runner=fake_update_runner,
+    )
+    try:
+        ws_url = f"ws://127.0.0.1:{handle.port}/ws/update"
+
+        # 1. Rejects missing token, invalid origin format, and web origin
+        with pytest.raises(InvalidStatus) as no_tok:
+            async with websockets.connect(ws_url, origin=valid_origin):
+                pass
+        assert no_tok.value.response.status_code == 401
+
+        with pytest.raises(InvalidStatus) as short_origin:
+            async with websockets.connect(
+                f"{ws_url}?token=secret-update-token",
+                origin="chrome-extension://abcdefghijklmnop",
+            ):
+                pass
+        assert short_origin.value.response.status_code == 403
+
+        with pytest.raises(InvalidStatus) as web_origin:
+            async with websockets.connect(
+                f"{ws_url}?token=secret-update-token",
+                origin="https://evil.example",
+            ):
+                pass
+        assert web_origin.value.response.status_code == 403
+
+        # 2. Runs update, streams stages, and rejects concurrent second update cleanly
+        async with websockets.connect(
+            f"{ws_url}?token=secret-update-token",
+            origin=valid_origin,
+        ) as ws1:
+            await ws1.send(json.dumps({"type": "start_update"}))
+            first_ev = json.loads(await asyncio.wait_for(ws1.recv(), timeout=2.0))
+            assert first_ev["kind"] == "progress"
+            assert first_ev["stage"] == "locating"
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+
+            async with websockets.connect(
+                f"{ws_url}?token=secret-update-token",
+                origin=valid_origin,
+            ) as ws2:
+                await ws2.send(json.dumps({"type": "start_update"}))
+                busy_ev = json.loads(await asyncio.wait_for(ws2.recv(), timeout=2.0))
+                assert busy_ev["kind"] == "error"
+                assert busy_ev["code"] == "UPDATE_IN_PROGRESS"
+
+            gate.set()
+            events = [first_ev]
+            while True:
+                ev = json.loads(await asyncio.wait_for(ws1.recv(), timeout=2.0))
+                events.append(ev)
+                if ev["kind"] in ("ready_to_reload", "error"):
+                    break
+
+            stages = [e["stage"] for e in events if e["kind"] == "progress"]
+            assert stages == ["locating", "downloading", "verifying", "installing"]
+            assert events[-1] == {"kind": "ready_to_reload", "version": "1.2.0"}
+    finally:
+        await handle.close()
+
+
+@pytest.mark.asyncio
+async def test_companion_ws_update_handles_mid_update_disconnect_and_sanitizes_internal_errors(capsys):
+    from subpulse_companion.updater import UpdateResult
+
+    engine = FakeTranscriptionEngine(reply_text="OK")
+    valid_ext_id = "e" * 32
+    valid_origin = f"chrome-extension://{valid_ext_id}"
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    call_count = 0
+
+    async def runner(extension_id: str, on_progress):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            on_progress("locating", "Locating")
+            started.set()
+            await gate.wait()
+            on_progress("installing", "Installing")
+            return UpdateResult(version="1.2.0", target_dir="mock-dir")
+        raise RuntimeError("secret internal path C:\\Private\\secret.txt")
+
+    handle = await start_companion_server(
+        host="127.0.0.1",
+        port=0,
+        token="secret-disconnect-token",
+        engine=engine,
+        update_runner=runner,
+    )
+    try:
+        ws_url = f"ws://127.0.0.1:{handle.port}/ws/update?token=secret-disconnect-token"
+
+        # 1. Client disconnects mid-update (simulating Popup closing) -> server finishes & logs cleanly
+        ws1 = await websockets.connect(ws_url, origin=valid_origin)
+        await ws1.send(json.dumps({"type": "start_update"}))
+        _ = await asyncio.wait_for(ws1.recv(), timeout=2.0)
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        await ws1.close()
+        gate.set()
+        await asyncio.sleep(0.15)
+
+        captured = capsys.readouterr()
+        assert "Extension updated to v1.2.0" in captured.out
+
+        # 2. Next client is NOT blocked by stale lock and unexpected error never leaks raw exception text
+        async with websockets.connect(ws_url, origin=valid_origin) as ws2:
+            await ws2.send(json.dumps({"type": "start_update"}))
+            err_ev = json.loads(await asyncio.wait_for(ws2.recv(), timeout=2.0))
+            assert err_ev["kind"] == "error"
+            assert err_ev["code"] == "UPDATE_FAILED"
+            assert "C:\\Private" not in err_ev["message"]
+            assert "secret.txt" not in err_ev["message"]
     finally:
         await handle.close()

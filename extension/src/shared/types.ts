@@ -326,6 +326,13 @@ export type RuntimeMessage =
     }
   | {
       readonly type: 'TRANSLATION_CACHE_CLEARED';
+    }
+  | {
+      readonly type: 'GET_UPDATE_STATUS';
+    }
+  | {
+      readonly type: 'CHECK_FOR_UPDATES';
+      readonly force?: boolean;
     };
 
 export interface OffscreenCaptureState {
@@ -361,4 +368,19 @@ export interface ContentSettingsSnapshot {
   readonly settings: Omit<SubPulseSettings, 'keys'>;
   readonly configuredAudioKey: boolean;
   readonly vodTranscribeReady?: boolean;
+}
+
+export interface UpdateStatusSnapshot {
+  readonly currentVersion: string;
+  readonly latestVersion: string | null;
+  readonly hasUpdate: boolean;
+  readonly releaseName: string | null;
+  readonly releaseUrl: string | null;
+  readonly releaseNotes: string;
+  readonly publishedAt: string | null;
+  readonly zipAssetName: string | null;
+  readonly zipDownloadUrl: string | null;
+  readonly checksumUrl: string | null;
+  readonly checkedAtMs: number;
+  readonly error: string | null;
 }

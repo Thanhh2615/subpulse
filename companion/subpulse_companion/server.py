@@ -4,17 +4,26 @@ import hmac
 from http import HTTPStatus
 import json
 import math
+from pathlib import Path
 import re
 import time
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 from urllib.parse import parse_qs, urlparse
 import websockets
 from websockets.asyncio.server import Server, ServerConnection, serve
 from websockets.datastructures import Headers
 from websockets.http11 import Request, Response
 
+from . import __version__
 from .engine import TranscriptionEngine
 from .protocol import decode_pcm_frame, encode_event
+from .updater import (
+    ProgressCallback,
+    UpdateResult,
+    UpdaterError,
+    extract_chrome_extension_id,
+    perform_verified_extension_update,
+)
 from .vad import FRAME_BYTES, VadSegment, create_streaming_vad
 
 
@@ -121,17 +130,24 @@ class CompanionServerHandle:
         await self.server.wait_closed()
 
 
+UpdateRunnerFn = Callable[[str, ProgressCallback], Awaitable[UpdateResult]]
+
+
 async def start_companion_server(
     *,
     host: str = "127.0.0.1",
     port: int = 8765,
     token: str,
     engine: TranscriptionEngine,
+    extension_dir: Optional[Path] = None,
+    update_runner: Optional[UpdateRunnerFn] = None,
 ) -> CompanionServerHandle:
     if host not in ("127.0.0.1", "localhost"):
         raise ValueError("Companion server must bind strictly to 127.0.0.1 or localhost")
     if not token:
         raise ValueError("Companion server requires a non-empty auth token")
+
+    update_lock = asyncio.Lock()
 
     async def process_request(
         connection: ServerConnection, request: Request
@@ -148,6 +164,8 @@ async def start_companion_server(
             body = json.dumps(
                 {
                     "status": "ok",
+                    "version": __version__,
+                    "capabilities": ["stream", "update"],
                     "model": engine.model_name,
                     "device": engine.device,
                     "computeType": engine.compute_type,
@@ -165,6 +183,22 @@ async def start_companion_server(
                 headers["Access-Control-Allow-Origin"] = origin
             return Response(HTTPStatus.OK.value, HTTPStatus.OK.phrase, headers, body)
 
+        if parsed.path == "/ws/update":
+            if extract_chrome_extension_id(origin) is None:
+                return connection.respond(
+                    HTTPStatus.FORBIDDEN,
+                    "Forbidden: update endpoint requires a valid Chrome extension origin.\n",
+                )
+            supplied = _extract_token(request)
+            if not supplied or not hmac.compare_digest(
+                supplied.encode("utf-8"), token.encode("utf-8")
+            ):
+                return connection.respond(
+                    HTTPStatus.UNAUTHORIZED,
+                    "Unauthorized: invalid companion token.\n",
+                )
+            return None
+
         if parsed.path != "/ws/stream":
             return connection.respond(HTTPStatus.NOT_FOUND, "Not found.\n")
 
@@ -178,7 +212,142 @@ async def start_companion_server(
             )
         return None
 
+    async def handle_update_client(ws: ServerConnection) -> None:
+        origin = ws.request.headers.get("Origin") if ws.request else None
+        extension_id = extract_chrome_extension_id(origin)
+        if not extension_id:
+            await ws.send(
+                json.dumps(
+                    {
+                        "kind": "error",
+                        "code": "INVALID_ORIGIN",
+                        "message": "Invalid Chrome extension origin.",
+                    }
+                )
+            )
+            return
+
+        loop = asyncio.get_running_loop()
+
+        try:
+            async for raw_msg in ws:
+                if not isinstance(raw_msg, str):
+                    continue
+                try:
+                    payload = json.loads(raw_msg)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(payload, dict) or payload.get("type") != "start_update":
+                    continue
+
+                if update_lock.locked():
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "kind": "error",
+                                "code": "UPDATE_IN_PROGRESS",
+                                "message": "Another extension update is already running.",
+                            }
+                        )
+                    )
+                    return
+
+                async with update_lock:
+                    progress_queue: asyncio.Queue[Optional[tuple[str, str]]] = asyncio.Queue()
+
+                    def on_progress(stage: str, detail: str) -> None:
+                        loop.call_soon_threadsafe(progress_queue.put_nowait, (stage, detail))
+
+                    async def _safe_send(payload_obj: dict[str, object]) -> None:
+                        try:
+                            await ws.send(json.dumps(payload_obj))
+                        except websockets.exceptions.ConnectionClosed:
+                            pass
+
+                    async def forward_progress() -> None:
+                        while True:
+                            item = await progress_queue.get()
+                            if item is None:
+                                break
+                            stage, detail = item
+                            await _safe_send(
+                                {
+                                    "kind": "progress",
+                                    "stage": stage,
+                                    "detail": detail,
+                                }
+                            )
+
+                    forward_task = asyncio.create_task(forward_progress())
+                    try:
+                        if update_runner is not None:
+                            result = await update_runner(extension_id, on_progress)
+                        else:
+                            result = await asyncio.to_thread(
+                                perform_verified_extension_update,
+                                extension_id=extension_id,
+                                explicit_dir=extension_dir,
+                                on_progress=on_progress,
+                            )
+                    except UpdaterError as exc:
+                        print(
+                            f"[SubPulse:Companion] Extension update failed [{exc.code}]: {exc.message}",
+                            flush=True,
+                        )
+                        loop.call_soon_threadsafe(progress_queue.put_nowait, None)
+                        await forward_task
+                        await _safe_send(
+                            {
+                                "kind": "error",
+                                "code": exc.code,
+                                "message": exc.message,
+                            }
+                        )
+                        return
+                    except Exception as exc:
+                        print(
+                            f"[SubPulse:Companion] Unexpected update failure: {exc}",
+                            flush=True,
+                        )
+                        loop.call_soon_threadsafe(progress_queue.put_nowait, None)
+                        await forward_task
+                        await _safe_send(
+                            {
+                                "kind": "error",
+                                "code": "UPDATE_FAILED",
+                                "message": "Unexpected internal update error.",
+                            }
+                        )
+                        return
+                    else:
+                        print(
+                            f"[SubPulse:Companion] Extension updated to v{result.version}",
+                            flush=True,
+                        )
+                        loop.call_soon_threadsafe(progress_queue.put_nowait, None)
+                        await forward_task
+                        await _safe_send(
+                            {
+                                "kind": "ready_to_reload",
+                                "version": result.version,
+                            }
+                        )
+                        return
+                    finally:
+                        if not forward_task.done():
+                            forward_task.cancel()
+                            try:
+                                await forward_task
+                            except asyncio.CancelledError:
+                                pass
+        except websockets.exceptions.ConnectionClosed:
+            pass
+
     async def handle_client(ws: ServerConnection) -> None:
+        req_path = urlparse(ws.request.path).path if ws.request else "/ws/stream"
+        if req_path == "/ws/update":
+            await handle_update_client(ws)
+            return
         source_lang = "auto"
         recent_context = ""
         vad = create_streaming_vad()

@@ -140,6 +140,7 @@ describe('SubPulse flat OLED/Porcelain design tokens and unslop rules', () => {
     expect(optionsHtml).toContain('class="sheet-body editorial-canvas"');
     expect(optionsHtml).not.toContain('neon-rail');
     expect(optionsHtml).not.toContain('STREAM PREVIEW');
+    expect(tokensCss).toMatch(/\[hidden\]\s*\{[^}]*display:\s*none\s*!important;/);
   });
 
   it('applies SubPulse zero-flash theme switching attributes cleanly', () => {

@@ -1038,3 +1038,158 @@ describe('createBackgroundController', () => {
     expect(cancelOffscreenVodSpy).toHaveBeenCalledWith(105);
   });
 });
+
+describe('service-worker update status and forced update check messages', () => {
+  it('handles GET_UPDATE_STATUS with storage cache and refreshes on CHECK_FOR_UPDATES force=true', async () => {
+    vi.resetModules();
+    const origChrome = Reflect.get(globalThis, 'chrome');
+    const origFetch = globalThis.fetch;
+
+    type OnMessageCallback = (
+      message: unknown,
+      sender: chrome.runtime.MessageSender,
+      sendResponse: (response?: unknown) => void,
+    ) => boolean | void;
+
+    const listenerHolder: { current: OnMessageCallback | null } = { current: null };
+    const stored: Record<string, unknown> = {};
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            tag_name: 'v1.2.0',
+            name: 'SubPulse v1.2.0',
+            draft: false,
+            prerelease: false,
+            html_url: 'https://github.com/Thanhh2615/subpulse/releases/tag/v1.2.0',
+            published_at: '2026-12-18T10:00:00Z',
+            body: 'Release notes 1.2.0',
+            assets: [
+              {
+                name: 'subpulse-extension-v1.2.0.zip',
+                browser_download_url:
+                  'https://github.com/Thanhh2615/subpulse/releases/download/v1.2.0/subpulse-extension-v1.2.0.zip',
+              },
+              {
+                name: 'SHA256SUMS.txt',
+                browser_download_url:
+                  'https://github.com/Thanhh2615/subpulse/releases/download/v1.2.0/SHA256SUMS.txt',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            tag_name: 'v1.3.0',
+            name: 'SubPulse v1.3.0',
+            draft: false,
+            prerelease: false,
+            html_url: 'https://github.com/Thanhh2615/subpulse/releases/tag/v1.3.0',
+            published_at: '2026-12-18T11:00:00Z',
+            body: 'Release notes 1.3.0',
+            assets: [
+              {
+                name: 'subpulse-extension-v1.3.0.zip',
+                browser_download_url:
+                  'https://github.com/Thanhh2615/subpulse/releases/download/v1.3.0/subpulse-extension-v1.3.0.zip',
+              },
+              {
+                name: 'SHA256SUMS.txt',
+                browser_download_url:
+                  'https://github.com/Thanhh2615/subpulse/releases/download/v1.3.0/SHA256SUMS.txt',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+    try {
+      Reflect.set(globalThis, 'fetch', fetchMock);
+      Reflect.set(globalThis, 'chrome', {
+        storage: {
+          local: {
+            get: vi.fn(async (key: string) => ({ [key]: stored[key] })),
+            set: vi.fn(async (patch: Record<string, unknown>) => {
+              Object.assign(stored, patch);
+            }),
+          },
+          onChanged: { addListener: vi.fn() },
+        },
+        tabs: {
+          onRemoved: { addListener: vi.fn() },
+          onUpdated: { addListener: vi.fn() },
+          query: vi.fn(async () => []),
+        },
+        commands: {
+          onCommand: { addListener: vi.fn() },
+        },
+        runtime: {
+          getManifest: () => ({ version: '1.1.0' }),
+          getURL: (path: string) => `chrome-extension://test/${path}`,
+          onMessage: {
+            addListener: (cb: OnMessageCallback) => {
+              listenerHolder.current = cb;
+            },
+          },
+        },
+      });
+
+      await import('../src/background/service-worker');
+
+      const dispatchMessage = (msg: RuntimeMessage): Promise<unknown> =>
+        new Promise((resolve) => {
+          if (!listenerHolder.current) {
+            resolve(undefined);
+            return;
+          }
+          const asyncReply = listenerHolder.current(msg, {}, (resp?: unknown) => {
+            resolve(resp);
+          });
+          if (asyncReply !== true) {
+            resolve(undefined);
+          }
+        });
+
+      const firstStatus = await dispatchMessage({ type: 'GET_UPDATE_STATUS' });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(firstStatus).toMatchObject({
+        currentVersion: '1.1.0',
+        latestVersion: '1.2.0',
+        hasUpdate: true,
+        zipAssetName: 'subpulse-extension-v1.2.0.zip',
+      });
+
+      const cachedStatus = await dispatchMessage({ type: 'GET_UPDATE_STATUS' });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(cachedStatus).toMatchObject({
+        latestVersion: '1.2.0',
+        hasUpdate: true,
+      });
+
+      const forcedStatus = await dispatchMessage({
+        type: 'CHECK_FOR_UPDATES',
+        force: true,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(forcedStatus).toMatchObject({
+        currentVersion: '1.1.0',
+        latestVersion: '1.3.0',
+        hasUpdate: true,
+        zipAssetName: 'subpulse-extension-v1.3.0.zip',
+      });
+    } finally {
+      Reflect.set(globalThis, 'fetch', origFetch);
+      if (origChrome === undefined) {
+        Reflect.deleteProperty(globalThis, 'chrome');
+      } else {
+        Reflect.set(globalThis, 'chrome', origChrome);
+      }
+      vi.resetModules();
+    }
+  });
+});
