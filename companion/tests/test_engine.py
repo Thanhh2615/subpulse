@@ -118,6 +118,11 @@ def test_faster_whisper_engine_passes_quality_thresholds_and_filters_segments(mo
     assert result == "Clean speech"
     assert len(recorded_calls) == 1
     kwargs = recorded_calls[0][1]
+    assert kwargs["beam_size"] == 1
+    assert kwargs["best_of"] == 1
+    assert kwargs["temperature"] == 0.0
+    assert kwargs["without_timestamps"] is True
+    assert kwargs["max_new_tokens"] == 128
     assert kwargs["vad_filter"] is True
     assert kwargs["vad_parameters"] == {"min_silence_duration_ms": 300, "speech_pad_ms": 120}
     assert kwargs["no_speech_threshold"] == 0.45

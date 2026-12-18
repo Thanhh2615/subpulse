@@ -85,7 +85,11 @@ describe('createGeminiLiveAdapter', () => {
     const setupMsg = JSON.parse(String(fake.sent[0])) as {
       setup: {
         model: string;
-        generationConfig: { responseModalities: string[] };
+        generationConfig: {
+          responseModalities: string[];
+          maxOutputTokens?: number;
+          thinkingConfig?: { thinkingBudget?: number };
+        };
         outputAudioTranscription?: Record<string, unknown>;
         systemInstruction?: { parts?: Array<{ text?: string }> };
       };
@@ -94,18 +98,22 @@ describe('createGeminiLiveAdapter', () => {
       'models/gemini-2.5-flash-native-audio-preview-12-2025',
     );
     expect(setupMsg.setup.generationConfig.responseModalities).toEqual(['AUDIO']);
+    expect(setupMsg.setup.generationConfig.maxOutputTokens).toBe(256);
+    expect(setupMsg.setup.generationConfig.thinkingConfig).toEqual({
+      thinkingBudget: 0,
+    });
     expect(setupMsg.setup.outputAudioTranscription).toEqual({});
     const liveSysText = setupMsg.setup.systemInstruction?.parts?.[0]?.text ?? '';
     expect(liveSysText).toContain('Giữ nguyên tên thư viện.');
     expect(liveSysText).toContain('KV Cache => KV Cache');
     expect(liveSysText).toContain('LLM Systems Lecture');
 
-    // Feed four 20ms frames (= 80ms batch = 1280 samples)
+    // Feed four 20ms frames (= two 40ms batches = 2 realtimeInput packets)
     for (let i = 0; i < 4; i += 1) {
       adapter.pushPcmFrame?.(new Int16Array(320).fill(500), 10000 + i * 20);
     }
 
-    expect(fake.sent.length).toBe(3);
+    expect(fake.sent.length).toBe(4);
     const audioMsg = JSON.parse(String(fake.sent[2])) as {
       realtimeInput: { audio?: { mimeType: string; data: string } };
     };
@@ -145,7 +153,7 @@ describe('createGeminiLiveAdapter', () => {
     expect(subs[1]).toMatchObject({
       kind: 'final',
       translatedText: 'Xin chào các bạn',
-      latencyMs: 450,
+      latencyMs: 410,
       telemetryMode: 'LIVE',
     });
 
@@ -918,7 +926,7 @@ describe('createGeminiLiveAdapter', () => {
     expect(finals[0]).toMatchObject({
       originalText: 'Fresh line',
       translatedText: 'Câu mới',
-      latencyMs: 300,
+      latencyMs: 260,
     });
     expect(events.some((e) => e.kind === 'error')).toBe(false);
     adapter.close();

@@ -401,7 +401,7 @@
                   </div>
                   <button id="test-deepgram-btn" type="button" class="btn sm">Kiểm tra</button>
                 </div>
-                <p class="cred-sub">WebSocket streaming Nova-2 độ trễ ~500ms · Chỉ cần điền khóa API, không cần chọn model</p>
+                <p class="cred-sub">WebSocket streaming Nova-3 độ trễ cực thấp · Chỉ cần điền khóa API, không cần chọn model</p>
                 <div id="test-deepgram-status" class="inline-feedback" hidden></div>
 
                 <div class="cred-fields">
@@ -412,7 +412,7 @@
                       <button type="button" class="btn sm reveal-btn" data-reveal-for="key-deepgram">Hiện</button>
                     </div>
                   </div>
-                  <p class="cred-note">Kết nối trực tiếp qua giao thức WebSocket chuẩn Nova-2 và dùng tham số ngắt khoảng lặng tại mục Tối ưu tốc độ.</p>
+                  <p class="cred-note">Kết nối trực tiếp qua giao thức WebSocket chuẩn Nova-3 (chunk 20ms, no_delay) và dùng tham số ngắt khoảng lặng tại mục Tối ưu tốc độ.</p>
                 </div>
               </article>
             </div>
@@ -857,6 +857,16 @@
                     </div>
                     <div class="row-control">
                       <input id="mute-tab-audio" class="toggle-check" type="checkbox" />
+                    </div>
+                  </div>
+
+                  <div class="setting-row setting-row-compact">
+                    <div class="row-info">
+                      <label class="row-label" for="experimental-vod-lookahead">Đón đầu âm thanh VOD ~0ms (Thử nghiệm Beta)</label>
+                      <p class="row-desc">Tải theo lát HTTP Range cho video dung lượng lớn (MP4/WebM/MKV), HLS .m3u8 và bộ đệm MSE không DRM trong Web Worker Offscreen để phiên âm &amp; dịch trước khi video phát tới (dùng khóa Deepgram / Groq / OpenAI; tự lùi về Live nếu có DRM hoặc livestream)</p>
+                    </div>
+                    <div class="row-control">
+                      <input id="experimental-vod-lookahead" class="toggle-check" type="checkbox" />
                     </div>
                   </div>
 

@@ -78,7 +78,7 @@ function getActiveModelName(settings: SubPulseSettings): string {
     case 'gemini-audio-vad':
       return settings.geminiFlashModel;
     case 'deepgram-live':
-      return 'nova-2';
+      return 'nova-3';
     case 'groq-whisper':
       return settings.groqWhisperModel;
     case 'openai-whisper':

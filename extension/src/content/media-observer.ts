@@ -16,6 +16,8 @@ export interface MediaObserverCallbacks {
   readonly onLiveCaptionText?: (text: string) => void;
   readonly onNavigationReset?: () => void;
   readonly onAdStateChange?: (isAdPlaying: boolean) => void;
+  readonly onPrimaryMediaChange?: (media: HTMLMediaElement | null) => void;
+  readonly onPageHookVodMessage?: (data: Record<string, unknown>) => void;
 }
 
 const CAPTION_DOM_SELECTORS: readonly string[] = [
@@ -433,6 +435,7 @@ export function createMediaObserver(
     primaryMedia = next;
 
     if (!next) {
+      callbacks.onPrimaryMediaChange?.(null);
       emitStateIfChanged();
       return;
     }
@@ -440,17 +443,27 @@ export function createMediaObserver(
     const handleTimeUpdate = () => callbacks.onTimeUpdate(next.currentTime || 0);
     const handleSeeked = () => callbacks.onSeeked(next.currentTime || 0);
     const handlePlayPause = () => emitStateIfChanged();
-    const handleTrackLoad = () => harvestTextTracks(next);
+    const handleTrackLoad = () => {
+      harvestTextTracks(next);
+      callbacks.onPrimaryMediaChange?.(next);
+    };
+    const handleDurationOrEmptied = () => {
+      callbacks.onPrimaryMediaChange?.(next);
+      emitStateIfChanged();
+    };
 
     next.addEventListener('timeupdate', handleTimeUpdate);
     next.addEventListener('seeked', handleSeeked);
     next.addEventListener('play', handlePlayPause);
     next.addEventListener('pause', handlePlayPause);
     next.addEventListener('loadedmetadata', handleTrackLoad);
+    next.addEventListener('durationchange', handleDurationOrEmptied);
+    next.addEventListener('emptied', handleDurationOrEmptied);
     next.textTracks?.addEventListener?.('addtrack', handleTrackLoad);
     next.textTracks?.addEventListener?.('change', handleTrackLoad);
 
     harvestTextTracks(next);
+    callbacks.onPrimaryMediaChange?.(next);
 
     mediaCleanup = () => {
       next.removeEventListener('timeupdate', handleTimeUpdate);
@@ -458,6 +471,8 @@ export function createMediaObserver(
       next.removeEventListener('play', handlePlayPause);
       next.removeEventListener('pause', handlePlayPause);
       next.removeEventListener('loadedmetadata', handleTrackLoad);
+      next.removeEventListener('durationchange', handleDurationOrEmptied);
+      next.removeEventListener('emptied', handleDurationOrEmptied);
       next.textTracks?.removeEventListener?.('addtrack', handleTrackLoad);
       next.textTracks?.removeEventListener?.('change', handleTrackLoad);
     };
@@ -500,6 +515,14 @@ export function createMediaObserver(
           ? event.data.url
           : window.location.href;
       resetForNavigation(nextUrl);
+      return;
+    }
+    if (
+      event.data.type === 'VOD_MSE_AUDIO_SEGMENT' ||
+      event.data.type === 'VOD_HLS_MANIFEST' ||
+      event.data.type === 'VOD_LOOKAHEAD_BLOCKED'
+    ) {
+      callbacks.onPageHookVodMessage?.(event.data);
       return;
     }
     if (event.data.type !== 'SUBTITLE_PAYLOAD') {

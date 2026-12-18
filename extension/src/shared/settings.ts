@@ -80,6 +80,7 @@ export const DEFAULT_SETTINGS: SubPulseSettings = {
   vadMaxSegmentMs: 2400,
   lookaheadSeconds: 30,
   backpressureMax: 2,
+  experimentalVodLookahead: false,
   muteTabAudio: false,
   uiTheme: 'dark',
   localHost: '127.0.0.1',
@@ -287,6 +288,10 @@ export function sanitizeSettings(raw: unknown): SubPulseSettings {
       4,
       true,
     ),
+    experimentalVodLookahead: coerceBoolean(
+      raw.experimentalVodLookahead,
+      DEFAULT_SETTINGS.experimentalVodLookahead,
+    ),
     muteTabAudio: coerceBoolean(raw.muteTabAudio, DEFAULT_SETTINGS.muteTabAudio),
     uiTheme: pickUnion(raw.uiTheme, VALID_THEMES, DEFAULT_SETTINGS.uiTheme),
     localHost: sanitizeLocalHost(raw.localHost),
@@ -389,6 +394,7 @@ export function areSettingsEqual(a: SubPulseSettings, b: SubPulseSettings): bool
     a.vadMaxSegmentMs === b.vadMaxSegmentMs &&
     a.lookaheadSeconds === b.lookaheadSeconds &&
     a.backpressureMax === b.backpressureMax &&
+    a.experimentalVodLookahead === b.experimentalVodLookahead &&
     a.muteTabAudio === b.muteTabAudio &&
     a.uiTheme === b.uiTheme &&
     a.localHost === b.localHost &&
@@ -431,6 +437,14 @@ export function hasConfiguredAudioKey(settings: SubPulseSettings): boolean {
   }
 }
 
+export function hasVodTranscriberKey(settings: SubPulseSettings): boolean {
+  return (
+    settings.keys.deepgramApiKey.length > 0 ||
+    settings.keys.groqApiKey.length > 0 ||
+    settings.keys.openaiApiKey.length > 0
+  );
+}
+
 export function toContentSettingsSnapshot(
   settings: SubPulseSettings,
 ): ContentSettingsSnapshot {
@@ -438,6 +452,7 @@ export function toContentSettingsSnapshot(
   return {
     settings: publicSettings,
     configuredAudioKey: hasConfiguredAudioKey(settings),
+    vodTranscribeReady: hasVodTranscriberKey(settings),
   };
 }
 

@@ -85,6 +85,51 @@ function extractGeminiErrorMessage(payload: unknown): string {
     : '';
 }
 
+export function extractPartialJsonStringField(raw: string, fieldName: string): string {
+  const keyPattern = new RegExp(`"${fieldName}"\\s*:\\s*"`);
+  const match = keyPattern.exec(raw);
+  if (!match) {
+    return '';
+  }
+  let out = '';
+  let i = match.index + match[0].length;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch === '"') {
+      break;
+    }
+    if (ch === '\\') {
+      if (i + 1 >= raw.length) {
+        break;
+      }
+      const next = raw[i + 1];
+      if (next === 'n') {
+        out += ' ';
+        i += 2;
+      } else if (next === 'r' || next === 't') {
+        out += ' ';
+        i += 2;
+      } else if (next === '"' || next === '\\' || next === '/') {
+        out += next;
+        i += 2;
+      } else if (next === 'u' && i + 5 < raw.length) {
+        const hex = raw.slice(i + 2, i + 6);
+        const code = Number.parseInt(hex, 16);
+        if (Number.isFinite(code)) {
+          out += String.fromCharCode(code);
+        }
+        i += 6;
+      } else {
+        break;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out.replace(/\s+/g, ' ').trim();
+}
+
 function parseAudioTranslationJson(rawText: string): {
   readonly original: string;
   readonly translated: string;
@@ -112,6 +157,112 @@ function parseAudioTranslationJson(rawText: string): {
   }
 }
 
+async function consumeGeminiAudioStream(
+  res: Response,
+  onPartialRaw: (accumulatedRaw: string) => void,
+): Promise<{ readonly rawText: string; readonly finishReason: string | undefined }> {
+  let accumulated = '';
+  let finishReason: string | undefined;
+  let seenSseData = false;
+
+  const handlePayload = (payload: unknown): void => {
+    const reason = extractGeminiFinishReason(payload);
+    if (reason) {
+      finishReason = reason;
+    }
+    const delta = extractGeminiCandidateText(payload);
+    if (delta) {
+      accumulated += delta;
+      onPartialRaw(accumulated);
+    }
+  };
+
+  const processLine = (rawLine: string): void => {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith('data:')) {
+      return;
+    }
+    seenSseData = true;
+    const dataStr = line.slice(5).trim();
+    if (!dataStr || dataStr === '[DONE]') {
+      return;
+    }
+    try {
+      handlePayload(JSON.parse(dataStr));
+    } catch {
+      // Ignore malformed SSE frame
+    }
+  };
+
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const raw = await res.text();
+    if (raw.includes('data:')) {
+      for (const line of raw.split(/\r?\n/)) {
+        processLine(line);
+      }
+      return { rawText: accumulated, finishReason };
+    }
+    try {
+      handlePayload(JSON.parse(raw));
+    } catch {
+      // Ignore non-JSON body
+    }
+    return { rawText: accumulated, finishReason };
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let rawFallback = '';
+  let completed = false;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      const chunk = decoder.decode(value, { stream: true });
+      if (!seenSseData && rawFallback.length < 65_536) {
+        rawFallback += chunk;
+      }
+      buffer += chunk;
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        processLine(line);
+      }
+    }
+    const tail = decoder.decode();
+    if (tail) {
+      if (!seenSseData && rawFallback.length < 65_536) {
+        rawFallback += tail;
+      }
+      buffer += tail;
+    }
+    if (buffer.trim()) {
+      for (const line of buffer.split(/\r?\n/)) {
+        processLine(line);
+      }
+    }
+  } finally {
+    if (!completed) {
+      await reader.cancel().catch(() => {});
+    }
+    reader.releaseLock();
+  }
+
+  if (!seenSseData && !accumulated && rawFallback.trim().startsWith('{')) {
+    try {
+      handlePayload(JSON.parse(rawFallback.trim()));
+    } catch {
+      // Ignore malformed unary fallback
+    }
+  }
+
+  return { rawText: accumulated, finishReason };
+}
+
 export function createGeminiAudioVadAdapter(
   config: GeminiAudioVadConfig,
 ): AudioProviderAdapter {
@@ -121,14 +272,17 @@ export function createGeminiAudioVadAdapter(
     /^models\//,
     '',
   );
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(config.apiKey.trim())}`;
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(config.apiKey.trim())}`;
 
   let sourceLang = config.sourceLang;
   let targetLang = config.targetLang;
+  let languageEpoch = 0;
   let callbacks: AudioAdapterCallbacks | null = null;
   let closed = false;
   let recentContextPairs: BilingualContextPair[] = [];
-  let activeController: AbortController | null = null;
+  const activeControllers = new Set<AbortController>();
+  let segmentSeq = 0;
+  let lastEmittedSeq = 0;
   const contextWindowSize = config.translationContext?.contextWindowSize ?? 4;
   const requestTimeoutMs = 15_000;
 
@@ -137,6 +291,13 @@ export function createGeminiAudioVadAdapter(
       return;
     }
     callbacks?.onEvent(ev);
+  }
+
+  function abortAllActive(): void {
+    for (const ctrl of activeControllers) {
+      ctrl.abort();
+    }
+    activeControllers.clear();
   }
 
   return {
@@ -162,6 +323,8 @@ export function createGeminiAudioVadAdapter(
         return;
       }
 
+      const seq = ++segmentSeq;
+      const reqEpoch = languageEpoch;
       const wavBytes = encodePcm16ToWav(segment.pcm, 16000);
       const audioBase64 = uint8ToBase64(wavBytes);
       const built = buildAudioVadTranslationPrompt({
@@ -172,7 +335,7 @@ export function createGeminiAudioVadAdapter(
       });
 
       const controller = new AbortController();
-      activeController = controller;
+      activeControllers.add(controller);
       const timeoutId = setTimeout(() => controller.abort(), requestTimeoutMs);
 
       try {
@@ -199,7 +362,8 @@ export function createGeminiAudioVadAdapter(
               },
             ],
             generationConfig: {
-              temperature: 0.2,
+              temperature: 0.1,
+              maxOutputTokens: 256,
               responseMimeType: 'application/json',
               ...(GEMINI_THINKING_MODEL_RE.test(model)
                 ? { thinkingConfig: { thinkingBudget: 0 } }
@@ -208,7 +372,8 @@ export function createGeminiAudioVadAdapter(
           }),
         });
 
-        if (closed) {
+        if (closed || controller.signal.aborted || reqEpoch !== languageEpoch) {
+          void res.body?.cancel?.().catch(() => {});
           return;
         }
 
@@ -217,6 +382,7 @@ export function createGeminiAudioVadAdapter(
           try {
             detail = extractGeminiErrorMessage(await res.json());
           } catch {
+            void res.body?.cancel?.().catch(() => {});
             detail = '';
           }
           const isAuthError =
@@ -232,14 +398,61 @@ export function createGeminiAudioVadAdapter(
           return;
         }
 
-        const payload: unknown = await res.json();
-        if (closed) {
+        let lastInterimTranslated = '';
+        const { rawText, finishReason } = await consumeGeminiAudioStream(
+          res,
+          (accumulatedRaw) => {
+            if (
+              closed ||
+              controller.signal.aborted ||
+              reqEpoch !== languageEpoch ||
+              seq !== segmentSeq ||
+              seq <= lastEmittedSeq
+            ) {
+              return;
+            }
+            const partialTranslated = extractPartialJsonStringField(
+              accumulatedRaw,
+              'translated',
+            );
+            if (
+              !partialTranslated ||
+              partialTranslated === lastInterimTranslated ||
+              isLikelyHallucination(partialTranslated)
+            ) {
+              return;
+            }
+            // Wait until at least 2 chars and avoid emitting when JSON is already complete (final emits next)
+            if (accumulatedRaw.trim().endsWith('}')) {
+              return;
+            }
+            lastInterimTranslated = partialTranslated;
+            const partialOriginal = extractPartialJsonStringField(
+              accumulatedRaw,
+              'original',
+            );
+            emit({
+              kind: 'interim',
+              originalText: partialOriginal,
+              translatedText: partialTranslated,
+              stableText: partialTranslated,
+              unstableText: '',
+              latencyMs: Math.max(0, Math.round(nowFn() - segment.capturedAtMs)),
+              telemetryMode: 'LIVE',
+            });
+          },
+        );
+
+        if (
+          closed ||
+          controller.signal.aborted ||
+          reqEpoch !== languageEpoch ||
+          seq < lastEmittedSeq
+        ) {
           return;
         }
-        const finishReason = extractGeminiFinishReason(payload);
-        const parsed = parseAudioTranslationJson(
-          extractGeminiCandidateText(payload),
-        );
+
+        const parsed = parseAudioTranslationJson(rawText);
         if (!parsed) {
           if (finishReason === 'MAX_TOKENS') {
             console.warn(
@@ -258,6 +471,7 @@ export function createGeminiAudioVadAdapter(
           return;
         }
 
+        lastEmittedSeq = seq;
         recentContextPairs = pushBilingualContext(
           recentContextPairs,
           {
@@ -276,7 +490,7 @@ export function createGeminiAudioVadAdapter(
           telemetryMode: 'LIVE',
         });
       } catch (err: unknown) {
-        if (closed) {
+        if (closed || controller.signal.aborted || reqEpoch !== languageEpoch) {
           return;
         }
         if (err instanceof Error && err.name === 'AbortError') {
@@ -292,13 +506,15 @@ export function createGeminiAudioVadAdapter(
         });
       } finally {
         clearTimeout(timeoutId);
-        if (activeController === controller) {
-          activeController = null;
-        }
+        activeControllers.delete(controller);
       }
     },
 
     updateLanguages(nextSource: string, nextTarget: string): void {
+      if (nextSource !== sourceLang || nextTarget !== targetLang) {
+        languageEpoch += 1;
+        abortAllActive();
+      }
       if (nextTarget !== targetLang) {
         recentContextPairs = [];
       }
@@ -309,8 +525,7 @@ export function createGeminiAudioVadAdapter(
     close(): void {
       closed = true;
       recentContextPairs = [];
-      activeController?.abort();
-      activeController = null;
+      abortAllActive();
     },
   };
 }

@@ -14,7 +14,8 @@
     "offscreen",
     "storage",
     "activeTab",
-    "scripting"
+    "scripting",
+    "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [
     "<all_urls>"

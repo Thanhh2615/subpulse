@@ -159,6 +159,9 @@ function populateForm(settings: SubPulseSettings, cache: ModelCacheMap): void {
   const muteCheck = elById('mute-tab-audio', HTMLInputElement);
   if (muteCheck) muteCheck.checked = settings.muteTabAudio;
 
+  const vodLookaheadCheck = elById('experimental-vod-lookahead', HTMLInputElement);
+  if (vodLookaheadCheck) vodLookaheadCheck.checked = settings.experimentalVodLookahead;
+
   setSelectValue('prompt-preset', settings.promptPreset);
   setTextareaValue('custom-system-prompt', settings.customSystemPrompt);
   setTextareaValue('glossary-text', settings.glossaryText);
@@ -405,6 +408,9 @@ function mergeOptionsDraft(
       elById('hud-hide-native-cc', HTMLInputElement)?.checked ??
       base.hideNativeCaptions,
     muteTabAudio: elById('mute-tab-audio', HTMLInputElement)?.checked ?? base.muteTabAudio,
+    experimentalVodLookahead:
+      elById('experimental-vod-lookahead', HTMLInputElement)?.checked ??
+      base.experimentalVodLookahead,
     geminiLiveModel: readModelValue(GEMINI_LIVE_FIELD, base.geminiLiveModel),
     geminiFlashModel: readModelValue(GEMINI_FLASH_FIELD, base.geminiFlashModel),
     groqWhisperModel: readModelValue(GROQ_WHISPER_FIELD, base.groqWhisperModel),

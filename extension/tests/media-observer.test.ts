@@ -790,4 +790,69 @@ describe('createMediaObserver', () => {
 
     observer.dispose();
   });
+
+  it('forwards VOD_HLS_MANIFEST messages and notifies onPrimaryMediaChange on durationchange and emptied events', async () => {
+    const vodMessages: Array<Record<string, unknown>> = [];
+    const mediaChanges: Array<HTMLMediaElement | null> = [];
+
+    const video = document.createElement('video');
+    vi.spyOn(video, 'getBoundingClientRect').mockReturnValue({
+      width: 640,
+      height: 360,
+      top: 0,
+      left: 0,
+      right: 640,
+      bottom: 360,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    document.body.appendChild(video);
+
+    const observer = createMediaObserver({
+      onStateChange: () => {},
+      onCuesDiscovered: () => {},
+      onTimeUpdate: () => {},
+      onSeeked: () => {},
+      onPrimaryMediaChange: (m) => mediaChanges.push(m),
+      onPageHookVodMessage: (data) => vodMessages.push(data),
+    });
+
+    observer.start();
+    const initialCount = mediaChanges.length;
+    expect(initialCount).toBeGreaterThanOrEqual(1);
+
+    video.dispatchEvent(new Event('durationchange'));
+    expect(mediaChanges.length).toBe(initialCount + 1);
+
+    video.dispatchEvent(new Event('emptied'));
+    expect(mediaChanges.length).toBe(initialCount + 2);
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: {
+          source: 'subpulse-page-hook',
+          type: 'VOD_HLS_MANIFEST',
+          manifest: {
+            url: 'https://cdn.example/hls/master.m3u8',
+            isMaster: true,
+            hasEndList: false,
+            hasEncryptionKey: false,
+            isSubtitlePlaylist: false,
+          },
+        },
+      }),
+    );
+
+    expect(vodMessages).toHaveLength(1);
+    expect(vodMessages[0]?.type).toBe('VOD_HLS_MANIFEST');
+
+    observer.dispose();
+
+    // After dispose, durationchange must NOT trigger callbacks
+    const countAfterDispose = mediaChanges.length;
+    video.dispatchEvent(new Event('durationchange'));
+    expect(mediaChanges.length).toBe(countAfterDispose);
+  });
 });

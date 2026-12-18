@@ -11,41 +11,70 @@ import {
   saveSettings,
   toContentSettingsSnapshot,
 } from '../shared/settings';
-import type { RuntimeMessage } from '../shared/types';
+import type { RuntimeMessage, VodProcessWindowResponse } from '../shared/types';
 import { createBackgroundController } from './controller';
 import { createIndexedDbTranslationCache } from './translation-cache';
+import { createVodHeaderRuleService } from './vod-header-rules';
 
 const translationCache = createIndexedDbTranslationCache({ maxEntries: 4000 });
+const vodHeaderRules = createVodHeaderRuleService();
 
 let offscreenCreating: Promise<void> | null = null;
 
-async function ensureOffscreenDocument(): Promise<void> {
+async function waitForOffscreenReady(): Promise<void> {
+  const maxAttempts = 8;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      const pong: unknown = await chrome.runtime.sendMessage({
+        type: 'PING_OFFSCREEN',
+      } satisfies RuntimeMessage);
+      if (typeof pong === 'object' && pong !== null && Reflect.get(pong, 'ok') === true) {
+        return;
+      }
+    } catch {
+      // Offscreen listener may still be mounting on cold start
+    }
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 40 * (attempt + 1));
+    });
+  }
+  throw new Error('[SubPulse:Background] Offscreen document did not respond to PING_OFFSCREEN');
+}
+
+async function hasOffscreenDocument(): Promise<boolean> {
   const offscreenUrl = chrome.runtime.getURL('offscreen.html');
   const contexts = await chrome.runtime.getContexts({
     contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT],
     documentUrls: [offscreenUrl],
   });
-  if (contexts.length > 0) {
+  return contexts.length > 0;
+}
+
+async function ensureOffscreenDocument(): Promise<void> {
+  if (await hasOffscreenDocument()) {
+    await waitForOffscreenReady();
     return;
   }
 
   if (offscreenCreating) {
     await offscreenCreating;
+    await waitForOffscreenReady();
     return;
   }
 
   offscreenCreating = chrome.offscreen
     .createDocument({
       url: 'offscreen.html',
-      reasons: [chrome.offscreen.Reason.USER_MEDIA],
+      reasons: [chrome.offscreen.Reason.USER_MEDIA, chrome.offscreen.Reason.WORKERS],
       justification:
-        'Capture active tab audio at 16kHz PCM for ultra-low-latency live subtitle translation.',
+        'Capture active tab audio and run background VOD audio decoding workers for ultra-low-latency subtitle translation.',
     })
     .finally(() => {
       offscreenCreating = null;
     });
 
   await offscreenCreating;
+  await waitForOffscreenReady();
 }
 
 function getTabMediaStreamId(targetTabId: number): Promise<string> {
@@ -63,6 +92,14 @@ function getTabMediaStreamId(targetTabId: number): Promise<string> {
       resolve(streamId);
     });
   });
+}
+
+function isVodProcessWindowResponse(value: unknown): value is VodProcessWindowResponse {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof Reflect.get(value, 'ok') === 'boolean'
+  );
 }
 
 function isRuntimeMessage(value: unknown): value is RuntimeMessage {
@@ -261,6 +298,41 @@ const controller = createBackgroundController({
       contextPairs,
     });
   },
+  vodHeaderRules,
+  async isTabActive(tabId) {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      return tab.active !== false;
+    } catch {
+      return false;
+    }
+  },
+  async processOffscreenVodWindow(request, settings): Promise<VodProcessWindowResponse> {
+    const resp: unknown = await chrome.runtime.sendMessage({
+      type: 'OFFSCREEN_VOD_PROCESS',
+      request,
+      settings,
+    } satisfies RuntimeMessage);
+    if (isVodProcessWindowResponse(resp)) {
+      return resp;
+    }
+    return {
+      ok: false,
+      errorCode: 'TRANSCRIBE_FAILED',
+      error: '[SubPulse:Background] Offscreen VOD document returned no response',
+    };
+  },
+  async cancelOffscreenVodTab(tabId) {
+    if (!(await hasOffscreenDocument())) {
+      return;
+    }
+    await chrome.runtime
+      .sendMessage({
+        type: 'OFFSCREEN_VOD_CANCEL',
+        tabId,
+      } satisfies RuntimeMessage)
+      .catch(() => {});
+  },
   translationCache,
 });
 
@@ -379,6 +451,42 @@ chrome.runtime.onMessage.addListener((rawMessage: unknown, sender, sendResponse)
         .then((resp) => sendResponse(resp));
       return true;
     }
+
+    case 'VOD_PROCESS_WINDOW': {
+      const senderTabId = sender.tab?.id;
+      if (senderTabId === undefined) {
+        sendResponse({
+          ok: false,
+          errorCode: 'CANCELLED',
+          error: '[SubPulse:Background] Missing sender tabId',
+        } satisfies VodProcessWindowResponse);
+        return false;
+      }
+      void controller
+        .handleVodProcessWindow(
+          senderTabId,
+          sender.frameId ?? 0,
+          rawMessage.request,
+          sender.tab?.active,
+          sender.tab?.url,
+        )
+        .then((resp) => sendResponse(resp))
+        .catch(() =>
+          sendResponse({
+            ok: false,
+            errorCode: 'TRANSCRIBE_FAILED',
+            error: '[SubPulse:Background] VOD window processing failed',
+          } satisfies VodProcessWindowResponse),
+        );
+      return true;
+    }
+
+    case 'VOD_CANCEL_TAB':
+      if (sender.tab?.id !== undefined) {
+        void controller.handleVodCancelTab(sender.tab.id, sender.frameId);
+      }
+      sendResponse({ ok: true });
+      return false;
 
     case 'GET_TAB_STATUS': {
       const targetTab = rawMessage.tabId ?? sender.tab?.id ?? 0;

@@ -54,4 +54,34 @@ describe('createPrefixStabilizer', () => {
     expect(step3.stableText).toBe('Hello');
     expect(step3.unstableText).toBe('how are you today');
   });
+
+  it('does not freeze when streaming ASR adds punctuation or capitalization mid-utterance', () => {
+    const stabilizer = createPrefixStabilizer();
+
+    stabilizer.pushInterim('so today we');
+    const s2 = stabilizer.pushInterim('so today we are');
+    expect(s2.stableText).toBe('so today we');
+
+    // Deepgram smart_format inserts capital letter and commas
+    const s3 = stabilizer.pushInterim('So, today we are going to build');
+    expect(s3.stableText).toBe('So, today we are');
+
+    const s4 = stabilizer.pushInterim('So, today we are going to build a fast engine');
+    expect(s4.stableText).toBe('So, today we are going to build');
+    expect(s4.unstableText).toBe('a fast engine');
+  });
+
+  it('recovers smoothly if ASR revises an earlier word and locks two or more new words ahead', () => {
+    const stabilizer = createPrefixStabilizer();
+
+    stabilizer.pushInterim('Hold the door');
+    expect(stabilizer.pushInterim('Hold the line').stableText).toBe('Hold the');
+
+    // Recognizer corrects word 0 -> single hypothesis does not shrink stableText
+    expect(stabilizer.pushInterim('Fold the line right').stableText).toBe('Hold the');
+
+    // Once new wording agrees 2+ tokens past old confirmed length, stabilizer advances instead of freezing
+    const recovered = stabilizer.pushInterim('Fold the line right now');
+    expect(recovered.stableText).toBe('Fold the line right');
+  });
 });

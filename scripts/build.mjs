@@ -24,6 +24,7 @@ await esbuild.build({
   entryPoints: {
     background: resolve(EXT, 'src/background/service-worker.ts'),
     offscreen: resolve(EXT, 'src/offscreen/offscreen.ts'),
+    'vod-decode-worker': resolve(EXT, 'src/offscreen/vod-decode-worker.ts'),
     popup: resolve(EXT, 'src/popup/popup.ts'),
     options: resolve(EXT, 'src/options/options.ts'),
   },

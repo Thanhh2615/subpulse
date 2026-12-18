@@ -875,4 +875,166 @@ describe('createBackgroundController', () => {
     expect(controller.hasReportedFrames(61)).toBe(true);
     expect(controller.hasReportedFrames(777)).toBe(false);
   });
+
+  it('orchestrates VOD_PROCESS_WINDOW with tab.active guard, MSE size cap, jobGeneration cancellation, frameId-checked VOD_CANCEL_TAB, and DNR cleanup', async () => {
+    let settings: SubPulseSettings = {
+      ...DEFAULT_SETTINGS,
+      experimentalVodLookahead: true,
+      keys: { ...DEFAULT_SETTINGS.keys, deepgramApiKey: 'dg-test' },
+    };
+    const ensureRuleSpy = vi.fn(async () => true);
+    const clearRuleSpy = vi.fn(async () => {});
+    const clearAllRulesSpy = vi.fn(async () => {});
+    const cancelOffscreenVodSpy = vi.fn(async () => {});
+    const ensureOffscreenSpy = vi.fn(async () => {});
+    let releaseSlowVod!: () => void;
+    const waitSlowVod = new Promise<void>((resolve) => {
+      releaseSlowVod = resolve;
+    });
+    let vodCallCount = 0;
+
+    const processOffscreenVodSpy = vi.fn(async () => {
+      vodCallCount += 1;
+      if (vodCallCount === 1) {
+        await waitSlowVod;
+      }
+      return {
+        ok: true,
+        provider: 'deepgram',
+        cues: [{ startSec: 1, endSec: 3, text: 'VOD cue' }],
+      };
+    });
+
+    const controller = createBackgroundController({
+      loadSettings: async () => settings,
+      saveSettings: async (patch) => {
+        settings = { ...settings, ...patch };
+        return settings;
+      },
+      sendToFrame: vi.fn(async () => {}),
+      sendToTabAll: vi.fn(async () => {}),
+      getMediaStreamId: vi.fn(async () => 's'),
+      ensureOffscreenDocument: ensureOffscreenSpy,
+      startOffscreenCapture: vi.fn(async () => ({ ok: true })),
+      stopOffscreenCapture: vi.fn(async () => {}),
+      updateOffscreenSettings: vi.fn(async () => ({ ok: true })),
+      setBadge: vi.fn(async () => {}),
+      translateBatch: vi.fn(async () => []),
+      vodHeaderRules: {
+        ensureRuleForTab: ensureRuleSpy,
+        clearRuleForTab: clearRuleSpy,
+        clearAllRules: clearAllRulesSpy,
+      },
+      isTabActive: async (tabId) => tabId !== 200,
+      processOffscreenVodWindow: processOffscreenVodSpy,
+      cancelOffscreenVodTab: cancelOffscreenVodSpy,
+    });
+
+    // 1. Background/inactive tab (tabId 200) must be rejected immediately
+    const inactiveRes = await controller.handleVodProcessWindow(
+      200,
+      0,
+      {
+        jobId: 'j-inactive',
+        windowStartSec: 0,
+        windowEndSec: 8,
+        sourceLang: 'en',
+        source: { kind: 'direct-url', url: 'https://cdn.example/v.mp4', pageUrl: 'https://site.example/w' },
+      },
+      false,
+    );
+    expect(inactiveRes.ok).toBe(false);
+    expect(inactiveRes.errorCode).toBe('CANCELLED');
+    expect(ensureRuleSpy).not.toHaveBeenCalled();
+
+    // 2. Oversized MSE initBase64 (> 256 KB) must be rejected in SW before touching Offscreen
+    const oversizedInit = 'A'.repeat(360_000);
+    const oversizedRes = await controller.handleVodProcessWindow(
+      101,
+      0,
+      {
+        jobId: 'j-big-mse',
+        windowStartSec: 0,
+        windowEndSec: 8,
+        sourceLang: 'en',
+        source: {
+          kind: 'mse-segment',
+          mimeType: 'audio/mp4',
+          startSec: 0,
+          endSec: 8,
+          initBase64: oversizedInit,
+          segmentBase64: 'AAAA',
+        },
+      },
+      true,
+    );
+    expect(oversizedRes.ok).toBe(false);
+    expect(oversizedRes.errorCode).toBe('CODEC_UNSUPPORTED');
+    expect(processOffscreenVodSpy).not.toHaveBeenCalled();
+
+    // 3. Start slow VOD job on tab 101 frame 0 -> installs DNR rule + calls Offscreen
+    const slowPromise = controller.handleVodProcessWindow(
+      101,
+      0,
+      {
+        jobId: 'j-slow',
+        windowStartSec: 0,
+        windowEndSec: 8,
+        sourceLang: 'en',
+        source: { kind: 'hls', url: 'https://cdn.example/m.m3u8', pageUrl: 'https://site.example/w' },
+      },
+      true,
+    );
+    await vi.waitFor(() => {
+      expect(processOffscreenVodSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(ensureRuleSpy).toHaveBeenCalledTimes(1);
+
+    // 4. Unloading ad iframe (frameId 9) calling VOD_CANCEL_TAB must NOT cancel main player (frameId 0)
+    await controller.handleVodCancelTab(101, 9);
+    expect(cancelOffscreenVodSpy).not.toHaveBeenCalled();
+
+    // 5. Main frame (frameId 0) calling VOD_CANCEL_TAB cancels Offscreen + clears DNR + invalidates slowPromise
+    await controller.handleVodCancelTab(101, 0);
+    expect(cancelOffscreenVodSpy).toHaveBeenCalledWith(101);
+    expect(clearRuleSpy).toHaveBeenCalledWith(101);
+
+    releaseSlowVod();
+    const slowResult = await slowPromise;
+    expect(slowResult.ok).toBe(false);
+    expect(slowResult.errorCode).toBe('CANCELLED');
+
+    // 6. External settings update turning experimentalVodLookahead OFF clears all DNR rules
+    await controller.handleExternalSettingsUpdate({
+      ...settings,
+      experimentalVodLookahead: false,
+    });
+    expect(clearAllRulesSpy).toHaveBeenCalled();
+
+    // 7. MSE job tracks senderTabUrl so first SPA URL change cancels VOD cleanly
+    settings = { ...settings, experimentalVodLookahead: true };
+    cancelOffscreenVodSpy.mockClear();
+    await controller.handleVodProcessWindow(
+      105,
+      0,
+      {
+        jobId: 'j-mse-spa',
+        windowStartSec: 0,
+        windowEndSec: 8,
+        sourceLang: 'en',
+        source: {
+          kind: 'mse-segment',
+          mimeType: 'audio/mp4',
+          startSec: 0,
+          endSec: 8,
+          initBase64: '',
+          segmentBase64: 'AAAA',
+        },
+      },
+      true,
+      'https://www.youtube.com/watch?v=videoA',
+    );
+    await controller.handleTabUrlChanged(105, 'https://www.youtube.com/watch?v=videoB');
+    expect(cancelOffscreenVodSpy).toHaveBeenCalledWith(105);
+  });
 });

@@ -210,6 +210,7 @@ export function createAudioPipeline<TStream extends MediaStreamLike = MediaStrea
         async (segment) => {
           await nextAdapter.processVadSegment?.(segment);
         },
+        2,
       );
     } else {
       vad = null;
@@ -265,8 +266,12 @@ export function createAudioPipeline<TStream extends MediaStreamLike = MediaStrea
     const usesVadPause =
       usesVadSegments ||
       next.audioProvider === 'gemini-live' ||
-      next.audioProvider === 'deepgram-live';
-    const usesVadMax = usesVadSegments || next.audioProvider === 'gemini-live';
+      next.audioProvider === 'deepgram-live' ||
+      next.audioProvider === 'local-companion';
+    const usesVadMax =
+      usesVadSegments ||
+      next.audioProvider === 'gemini-live' ||
+      next.audioProvider === 'local-companion';
     return (
       prev.audioProvider !== next.audioProvider ||
       prev.textTranslator !== next.textTranslator ||

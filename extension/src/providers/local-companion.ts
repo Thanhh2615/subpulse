@@ -1,9 +1,8 @@
-import { createPrefixStabilizer } from '../core/prefix-stabilizer';
-import { pushBilingualContext } from '../core/prompt-builder';
-import type {
-  BilingualContextPair,
-  TranslationContextConfig,
-} from '../shared/types';
+import {
+  createLiveStreamTranslator,
+  type LiveStreamTranslator,
+} from '../core/live-translator';
+import type { TranslationContextConfig } from '../shared/types';
 import { isLikelyHallucination } from './whisper-vad';
 import type { TextTranslator } from './text-translator';
 import {
@@ -23,6 +22,8 @@ export interface LocalCompanionConfig {
   readonly model?: string;
   readonly sourceLang: string;
   readonly targetLang: string;
+  readonly vadPauseMs?: number;
+  readonly vadMaxSegmentMs?: number;
   readonly translator: TextTranslator;
   readonly translationContext?: TranslationContextConfig;
   readonly wsFactory?: WebSocketFactory;
@@ -70,7 +71,6 @@ export function createLocalCompanionAdapter(
   const createWs: WebSocketFactory = config.wsFactory ?? createBrowserWebSocket;
   const maxReconnectAttempts = Math.max(0, config.maxReconnectAttempts ?? 5);
   const reconnectBaseMs = Math.max(0, config.reconnectBaseMs ?? 1000);
-  const stabilizer = createPrefixStabilizer();
 
   let sourceLang = config.sourceLang;
   let targetLang = config.targetLang;
@@ -80,24 +80,11 @@ export function createLocalCompanionAdapter(
   let reconnectAttempts = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let cancelPendingOpen: (() => void) | null = null;
-  let recentContextPairs: BilingualContextPair[] = [];
-  const contextWindowSize = config.translationContext?.contextWindowSize ?? 4;
 
   let pcmBatch: Int16Array[] = [];
   let pcmSamples = 0;
   let batchCapturedAtMs = 0;
-
-  let utteranceId = 0;
-  let lastStableOriginal = '';
-  let lastStableTranslated = '';
-  let translationInFlight = false;
-  let pendingInterim: {
-    readonly utterance: number;
-    readonly originalFull: string;
-    readonly stableSource: string;
-    readonly capturedAtMs: number | null;
-    readonly inferenceMs: number | null;
-  } | null = null;
+  let liveTranslator: LiveStreamTranslator | null = null;
 
   function emit(ev: ProviderEvent): void {
     if (closed) {
@@ -113,22 +100,30 @@ export function createLocalCompanionAdapter(
     }
   }
 
-  function resetStabilizerState(): void {
-    utteranceId += 1;
-    lastStableOriginal = '';
-    lastStableTranslated = '';
-    pendingInterim = null;
-    stabilizer.reset();
-  }
-
   function computeLatencyMs(
     capturedAtMs: number | null,
-    inferenceMs: number | null,
+    inferenceMs: number | null = null,
   ): number | null {
     if (capturedAtMs !== null && capturedAtMs > 0) {
       return Math.max(0, Math.round(nowFn() - capturedAtMs));
     }
     return inferenceMs;
+  }
+
+  function ensureLiveTranslator(): LiveStreamTranslator {
+    if (!liveTranslator) {
+      liveTranslator = createLiveStreamTranslator({
+        translator: config.translator,
+        sourceLang,
+        targetLang,
+        translationContext: config.translationContext,
+        telemetryMode: 'LOCAL',
+        providerTag: 'LocalCompanion',
+        emit,
+        computeLatencyMs,
+      });
+    }
+    return liveTranslator;
   }
 
   function flushBatch(): void {
@@ -142,77 +137,7 @@ export function createLocalCompanionAdapter(
     ws.send(packet);
   }
 
-  async function translateAndEmitInterim(
-    currentUtterance: number,
-    originalFull: string,
-    stableSource: string,
-    capturedAtMs: number | null,
-    inferenceMs: number | null,
-  ): Promise<void> {
-    if (!stableSource || closed) {
-      return;
-    }
-    if (translationInFlight) {
-      pendingInterim = {
-        utterance: currentUtterance,
-        originalFull,
-        stableSource,
-        capturedAtMs,
-        inferenceMs,
-      };
-      return;
-    }
-    translationInFlight = true;
-    try {
-      const [translated] = await config.translator.translateBatch([stableSource], {
-        sourceLang,
-        targetLang,
-        contextLines: recentContextPairs.map((p) => p.original),
-        contextPairs: recentContextPairs,
-        translationContext: config.translationContext,
-      });
-      if (closed || currentUtterance !== utteranceId || !translated) {
-        return;
-      }
-      const trimmedTranslation = translated.trim();
-      if (!trimmedTranslation) {
-        return;
-      }
-      lastStableTranslated = trimmedTranslation;
-      emit({
-        kind: 'interim',
-        originalText: originalFull,
-        translatedText: trimmedTranslation,
-        stableText: trimmedTranslation,
-        unstableText: '',
-        latencyMs: computeLatencyMs(capturedAtMs, inferenceMs),
-        telemetryMode: 'LOCAL',
-      });
-    } catch {
-      // Skip transient interim translation failure; final pass will translate cleanly
-    } finally {
-      translationInFlight = false;
-      if (
-        !closed &&
-        pendingInterim !== null &&
-        pendingInterim.utterance === utteranceId
-      ) {
-        const next = pendingInterim;
-        pendingInterim = null;
-        void translateAndEmitInterim(
-          next.utterance,
-          next.originalFull,
-          next.stableSource,
-          next.capturedAtMs,
-          next.inferenceMs,
-        );
-      } else {
-        pendingInterim = null;
-      }
-    }
-  }
-
-  async function handleIncomingPayload(parsed: unknown): Promise<void> {
+  function handleIncomingPayload(parsed: unknown): void {
     if (closed || !isRecord(parsed) || typeof parsed.kind !== 'string') {
       return;
     }
@@ -240,7 +165,7 @@ export function createLocalCompanionAdapter(
 
     const originalText =
       typeof parsed.originalText === 'string' ? parsed.originalText.trim() : '';
-    let translatedText =
+    const translatedText =
       typeof parsed.translatedText === 'string' ? parsed.translatedText.trim() : '';
 
     if (!originalText && !translatedText) {
@@ -248,7 +173,7 @@ export function createLocalCompanionAdapter(
     }
     if (originalText && isLikelyHallucination(originalText)) {
       if (parsed.kind === 'final') {
-        resetStabilizerState();
+        liveTranslator?.resetUtterance();
       }
       return;
     }
@@ -264,20 +189,7 @@ export function createLocalCompanionAdapter(
 
     if (parsed.kind === 'interim') {
       if (!translatedText && originalText) {
-        const stabilized = stabilizer.pushInterim(originalText);
-        if (
-          stabilized.stableText &&
-          stabilized.stableText !== lastStableOriginal
-        ) {
-          lastStableOriginal = stabilized.stableText;
-          void translateAndEmitInterim(
-            utteranceId,
-            originalText,
-            stabilized.stableText,
-            capturedAtMs,
-            inferenceMs,
-          );
-        }
+        ensureLiveTranslator().pushInterim(originalText, capturedAtMs, inferenceMs);
         return;
       }
 
@@ -291,57 +203,16 @@ export function createLocalCompanionAdapter(
       return;
     }
 
-    stabilizer.commitFinal(originalText);
-    utteranceId += 1;
-    lastStableOriginal = '';
-    pendingInterim = null;
-    const fallbackStableTranslated = lastStableTranslated;
-    lastStableTranslated = '';
-
     if (!translatedText && originalText) {
-      try {
-        const [translated] = await config.translator.translateBatch([originalText], {
-          sourceLang,
-          targetLang,
-          contextLines: recentContextPairs.map((p) => p.original),
-          contextPairs: recentContextPairs,
-          translationContext: config.translationContext,
-        });
-        translatedText = (translated || fallbackStableTranslated || originalText).trim();
-      } catch (err: unknown) {
-        emit({
-          kind: 'error',
-          code: 'CONNECTION_ERROR',
-          message:
-            err instanceof Error
-              ? err.message
-              : '[SubPulse:LocalCompanion] Translation failed',
-        });
-        return;
-      }
-    }
-
-    if (closed) {
+      ensureLiveTranslator().commitFinal(originalText, capturedAtMs, inferenceMs);
       return;
     }
 
-    const resolvedTranslation = translatedText || fallbackStableTranslated || originalText;
-
-    if (originalText) {
-      recentContextPairs = pushBilingualContext(
-        recentContextPairs,
-        {
-          original: originalText,
-          ...(resolvedTranslation ? { translated: resolvedTranslation } : {}),
-        },
-        contextWindowSize,
-      );
-    }
-
+    liveTranslator?.resetUtterance();
     emit({
       kind: 'final',
       originalText,
-      translatedText: resolvedTranslation,
+      translatedText: translatedText || originalText,
       latencyMs: computeLatencyMs(capturedAtMs, inferenceMs),
       telemetryMode: 'LOCAL',
     });
@@ -419,6 +290,12 @@ export function createLocalCompanionAdapter(
             sourceLang,
             targetLang,
             ...(config.model ? { model: config.model } : {}),
+            ...(typeof config.vadPauseMs === 'number'
+              ? { vadPauseMs: config.vadPauseMs }
+              : {}),
+            ...(typeof config.vadMaxSegmentMs === 'number'
+              ? { vadMaxSegmentMs: config.vadMaxSegmentMs }
+              : {}),
           }),
         );
         emit({ kind: 'status', telemetryMode: 'LOCAL' });
@@ -433,7 +310,7 @@ export function createLocalCompanionAdapter(
         }
         try {
           const parsed: unknown = JSON.parse(ev.data);
-          void handleIncomingPayload(parsed);
+          handleIncomingPayload(parsed);
         } catch {
           // Ignore malformed JSON frames
         }
@@ -536,7 +413,8 @@ export function createLocalCompanionAdapter(
       closed = false;
       reconnectAttempts = 0;
       clearReconnectTimer();
-      resetStabilizerState();
+      liveTranslator?.dispose();
+      liveTranslator = null;
 
       if (!isAllowedLoopback(config.host)) {
         emit({
@@ -585,11 +463,9 @@ export function createLocalCompanionAdapter(
     },
 
     updateLanguages(nextSource: string, nextTarget: string): void {
-      if (nextTarget !== targetLang) {
-        recentContextPairs = [];
-      }
       sourceLang = nextSource;
       targetLang = nextTarget;
+      liveTranslator?.updateLanguages(nextSource, nextTarget);
       if (!closed && ws && ws.readyState === 1) {
         ws.send(JSON.stringify({ type: 'config', sourceLang, targetLang }));
       }
@@ -602,8 +478,8 @@ export function createLocalCompanionAdapter(
       cancelPendingOpen = null;
       pcmBatch = [];
       pcmSamples = 0;
-      recentContextPairs = [];
-      resetStabilizerState();
+      liveTranslator?.dispose();
+      liveTranslator = null;
       if (ws) {
         const currentWs = ws;
         ws = null;

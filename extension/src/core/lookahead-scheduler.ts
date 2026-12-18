@@ -32,6 +32,7 @@ export interface LookaheadSchedulerConfig {
 
 export interface LookaheadScheduler {
   setCues(cues: readonly SubtitleCue[], currentTimeSec?: number): void;
+  mergeCues(cues: readonly SubtitleCue[], currentTimeSec?: number): void;
   clearTranslations(): void;
   updateConfig(partial: {
     readonly lookaheadSeconds?: number;
@@ -305,47 +306,85 @@ export function createLookaheadScheduler(
     }
   }
 
+  function setCuesInternal(nextCues: readonly SubtitleCue[], currentTimeSec?: number): void {
+    if (disposed) {
+      return;
+    }
+    if (typeof currentTimeSec === 'number' && Number.isFinite(currentTimeSec)) {
+      lastPlaybackSec = Math.max(0, currentTimeSec);
+    }
+
+    if (nextCues.length === 0) {
+      generation += 1;
+      abortAllInFlight();
+      resetErrorBackoff();
+      cues = [];
+      translations = new Map();
+      return;
+    }
+
+    const preserved = new Map<string, string>();
+    for (let i = 0; i < cues.length; i += 1) {
+      const oldCue = cues[i];
+      const tr = translations.get(i);
+      if (oldCue && tr) {
+        preserved.set(`${oldCue.startSec}|${oldCue.endSec}|${oldCue.text}`, tr);
+      }
+    }
+
+    generation += 1;
+    abortAllInFlight();
+    resetErrorBackoff();
+    cues = [...nextCues];
+    translations = new Map();
+    for (let i = 0; i < cues.length; i += 1) {
+      const nextCue = cues[i];
+      if (!nextCue) {
+        continue;
+      }
+      const hit = preserved.get(`${nextCue.startSec}|${nextCue.endSec}|${nextCue.text}`);
+      if (hit) {
+        translations.set(i, hit);
+      }
+    }
+    scheduleWindow(lastPlaybackSec);
+  }
+
   return {
     setCues(nextCues: readonly SubtitleCue[], currentTimeSec?: number): void {
+      setCuesInternal(nextCues, currentTimeSec);
+    },
+
+    mergeCues(nextCues: readonly SubtitleCue[], currentTimeSec?: number): void {
       if (disposed) {
         return;
       }
       if (typeof currentTimeSec === 'number' && Number.isFinite(currentTimeSec)) {
         lastPlaybackSec = Math.max(0, currentTimeSec);
       }
-
-      if (nextCues.length === 0) {
-        generation += 1;
-        abortAllInFlight();
-        resetErrorBackoff();
-        cues = [];
-        translations = new Map();
+      if (cues.length === 0 || nextCues.length < cues.length) {
+        setCuesInternal(nextCues, currentTimeSec);
         return;
       }
-
-      const preserved = new Map<string, string>();
+      let isStrictPrefixExtension = true;
+      let anyEndSecChanged = false;
       for (let i = 0; i < cues.length; i += 1) {
-        const oldCue = cues[i];
-        const tr = translations.get(i);
-        if (oldCue && tr) {
-          preserved.set(`${oldCue.startSec}|${oldCue.endSec}|${oldCue.text}`, tr);
+        const cur = cues[i];
+        const inc = nextCues[i];
+        if (!cur || !inc || cur.startSec !== inc.startSec || cur.text !== inc.text) {
+          isStrictPrefixExtension = false;
+          break;
+        }
+        if (cur.endSec !== inc.endSec) {
+          anyEndSecChanged = true;
         }
       }
-
-      generation += 1;
-      abortAllInFlight();
-      resetErrorBackoff();
-      cues = [...nextCues];
-      translations = new Map();
-      for (let i = 0; i < cues.length; i += 1) {
-        const nextCue = cues[i];
-        if (!nextCue) {
-          continue;
-        }
-        const hit = preserved.get(`${nextCue.startSec}|${nextCue.endSec}|${nextCue.text}`);
-        if (hit) {
-          translations.set(i, hit);
-        }
+      if (!isStrictPrefixExtension) {
+        setCuesInternal(nextCues, currentTimeSec);
+        return;
+      }
+      if (nextCues.length > cues.length || anyEndSecChanged) {
+        cues = [...nextCues];
       }
       scheduleWindow(lastPlaybackSec);
     },

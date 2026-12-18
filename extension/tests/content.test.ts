@@ -661,4 +661,103 @@ describe('content script Stage 2B integration', () => {
       expect(getHudElements().stableSpan?.textContent).toBe('VI-2');
     });
   });
+
+  it('routes VOD lookahead through VOD_PROCESS_WINDOW with mergeCues (non-aborting) and cancels on visibility hidden', async () => {
+    const sentMessages: RuntimeMessage[] = [];
+    let vodCalls = 0;
+    let resolveFirstTranslate!: (val: { ok: boolean; translations: string[] }) => void;
+    let translateCalls = 0;
+
+    sendMessageHandler = async (msg: unknown) => {
+      if (!isRecord(msg) || typeof msg.type !== 'string') {
+        return null;
+      }
+      sentMessages.push(msg as RuntimeMessage);
+      if (msg.type === 'GET_SETTINGS_SNAPSHOT') {
+        return {
+          settings: createPublicSettings({
+            enabled: true,
+            mode: 'auto',
+            experimentalVodLookahead: true,
+            lookaheadSeconds: 20,
+          }),
+          configuredAudioKey: true,
+          vodTranscribeReady: true,
+        };
+      }
+      if (msg.type === 'VOD_PROCESS_WINDOW') {
+        vodCalls += 1;
+        const req = msg.request as { windowStartSec: number; windowEndSec: number };
+        if (vodCalls === 1) {
+          return {
+            ok: true,
+            provider: 'deepgram',
+            effectiveStartSec: req.windowStartSec,
+            effectiveEndSec: req.windowEndSec,
+            cues: [{ startSec: 0.5, endSec: 5, text: 'First VOD line' }],
+          };
+        }
+        return {
+          ok: true,
+          provider: 'deepgram',
+          effectiveStartSec: req.windowStartSec,
+          effectiveEndSec: req.windowEndSec,
+          cues: [{ startSec: 9, endSec: 13, text: 'Second VOD line' }],
+        };
+      }
+      if (msg.type === 'TRANSLATE_BATCH') {
+        translateCalls += 1;
+        if (translateCalls === 1) {
+          return new Promise((resolve) => {
+            resolveFirstTranslate = resolve;
+          });
+        }
+        const items = Array.isArray(msg.items)
+          ? msg.items.filter((x): x is string => typeof x === 'string')
+          : [];
+        return { ok: true, translations: items.map((s) => `VI:${s}`) };
+      }
+      return null;
+    };
+
+    const video = document.createElement('video');
+    Object.defineProperty(video, 'currentSrc', {
+      value: 'https://cdn.example/demo.mp4',
+      configurable: true,
+    });
+    Object.defineProperty(video, 'duration', { value: 30, configurable: true });
+    Object.defineProperty(video, 'currentTime', { value: 1, writable: true, configurable: true });
+    Object.defineProperty(video, 'paused', { value: false, configurable: true });
+    Object.defineProperty(video, 'mediaKeys', { value: null, configurable: true });
+    document.body.appendChild(video);
+
+    await installContentScript();
+    // Activate frame -> triggers VOD_PROCESS_WINDOW for [0..8] and [8..23]
+    sendRuntimeMessageToContent({ type: 'HUD_SET_ACTIVE', active: true });
+
+    await vi.waitFor(() => {
+      expect(vodCalls).toBeGreaterThanOrEqual(2);
+      expect(translateCalls).toBeGreaterThanOrEqual(1);
+    });
+
+    // Resolve first translation AFTER 2nd VOD window was merged -> must still render (not aborted!)
+    resolveFirstTranslate({ ok: true, translations: ['VI:First VOD line'] });
+    await vi.waitFor(() => {
+      expect(getHudElements().stableSpan?.textContent).toBe('VI:First VOD line');
+    });
+
+    // Tab becomes hidden -> sends VOD_CANCEL_TAB
+    Object.defineProperty(document, 'visibilityState', {
+      value: 'hidden',
+      configurable: true,
+    });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(sentMessages.some((m) => m.type === 'VOD_CANCEL_TAB')).toBe(true);
+
+    // Restore visibilityState for clean teardown
+    Object.defineProperty(document, 'visibilityState', {
+      value: 'visible',
+      configurable: true,
+    });
+  });
 });

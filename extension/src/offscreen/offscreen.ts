@@ -17,6 +17,7 @@ import {
   type AudioContextLike,
 } from './audio-pipeline';
 import { createWebAudioContextBridge } from './audio-context-bridge';
+import { createVodOffscreenRunner } from './vod-offscreen-runner';
 
 function buildProviderAdapter(
   settings: SubPulseSettings,
@@ -34,8 +35,8 @@ function buildProviderAdapter(
         translationContext,
         silenceDurationMs: Math.min(1200, Math.max(300, settings.vadPauseMs)),
         maxTurnDurationMs: Math.min(
-          6000,
-          Math.max(2500, Math.round(settings.vadMaxSegmentMs * 1.5)),
+          4800,
+          Math.max(2000, Math.round(settings.vadMaxSegmentMs * 1.15)),
         ),
       });
     case 'gemini-audio-vad':
@@ -83,6 +84,8 @@ function buildProviderAdapter(
         model: settings.localWhisperModel,
         sourceLang: settings.sourceLang,
         targetLang: settings.targetLang,
+        vadPauseMs: settings.vadPauseMs,
+        vadMaxSegmentMs: settings.vadMaxSegmentMs,
         translator,
         translationContext,
       });
@@ -186,9 +189,43 @@ const pipeline = createAudioPipeline<MediaStream>({
   },
 });
 
+function isRuntimeMessage(value: unknown): value is RuntimeMessage {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof Reflect.get(value, 'type') === 'string'
+  );
+}
+
+const vodRunner = createVodOffscreenRunner({
+  workerUrl: chrome.runtime.getURL('vod-decode-worker.js'),
+});
+
 chrome.runtime.onMessage.addListener(
-  (message: RuntimeMessage, _sender, sendResponse) => {
+  (rawMessage: unknown, _sender, sendResponse) => {
+    if (!isRuntimeMessage(rawMessage)) {
+      return false;
+    }
+    const message = rawMessage;
     if (message.type === 'PING_OFFSCREEN') {
+      sendResponse({ ok: true });
+      return false;
+    }
+    if (message.type === 'OFFSCREEN_VOD_PROCESS') {
+      void vodRunner
+        .processWindow(message.request, message.settings)
+        .then((result) => sendResponse(result))
+        .catch((err: unknown) => {
+          sendResponse({
+            ok: false,
+            errorCode: 'TRANSCRIBE_FAILED',
+            error: err instanceof Error ? err.message : 'VOD process failed',
+          });
+        });
+      return true;
+    }
+    if (message.type === 'OFFSCREEN_VOD_CANCEL') {
+      vodRunner.cancelTab(message.tabId);
       sendResponse({ ok: true });
       return false;
     }

@@ -466,6 +466,55 @@ export function buildTextTranslationPrompt(params: {
   };
 }
 
+export function buildLiveTextTranslationPrompt(params: {
+  readonly sourceLang: string;
+  readonly targetLang: string;
+  readonly text: string;
+  readonly contextLines?: readonly string[];
+  readonly contextPairs?: readonly BilingualContextPair[];
+  readonly translationContext?: TranslationContextConfig;
+  readonly maxContextPairs?: number;
+}): BuiltTextPrompt {
+  const srcLabel =
+    params.sourceLang.trim().toLowerCase() === 'auto'
+      ? 'the detected spoken language'
+      : formatLanguageLabel(params.sourceLang);
+  const targetLabel = formatLanguageLabel(params.targetLang);
+
+  const systemParts: string[] = [
+    `Translate live spoken subtitle text naturally from ${srcLabel} to ${targetLabel}. Keep it concise and preserve tone.`,
+    `Always output in ${targetLabel}. Output ONLY the translated subtitle text with no JSON, quotes, numbering, or explanations.`,
+    ...formatStaticContextSections(params.translationContext),
+  ];
+
+  const configuredWindow = params.translationContext?.contextWindowSize ?? 4;
+  const effectiveWindow =
+    params.maxContextPairs !== undefined
+      ? Math.min(configuredWindow, Math.max(0, Math.round(params.maxContextPairs)))
+      : configuredWindow;
+  const formattedHistory = normalizeContextLines(
+    params.contextLines,
+    params.contextPairs,
+    effectiveWindow,
+  );
+
+  const userParts: string[] = [];
+  if (formattedHistory.length > 0) {
+    userParts.push(
+      `Recent dialogue (reference only, do not translate):\n${formattedHistory.join('\n')}`,
+    );
+  }
+  userParts.push(`Translate to ${targetLabel}:\n${params.text}`);
+
+  const systemPrompt = systemParts.join('\n\n');
+  const userPrompt = userParts.join('\n\n');
+  return {
+    systemPrompt,
+    userPrompt,
+    estimatedTokens: estimatePromptTokens(`${systemPrompt}\n${userPrompt}`),
+  };
+}
+
 export function buildLiveAudioSystemPrompt(params: {
   readonly sourceLang: string;
   readonly targetLang: string;

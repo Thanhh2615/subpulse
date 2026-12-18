@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import hmac
 from http import HTTPStatus
 import json
+import math
 import re
 import time
 from typing import Optional
@@ -100,6 +101,15 @@ def _is_origin_allowed(origin: Optional[str]) -> bool:
     return origin.startswith(ALLOWED_ORIGIN_PREFIXES)
 
 
+@dataclass(frozen=True)
+class _WorkItem:
+    segment: VadSegment
+    is_interim: bool = False
+
+
+INTERIM_SNAPSHOT_INTERVAL_MS = 650
+
+
 @dataclass
 class CompanionServerHandle:
     server: Server
@@ -172,9 +182,11 @@ async def start_companion_server(
         source_lang = "auto"
         recent_context = ""
         vad = create_streaming_vad()
-        work_queue: asyncio.Queue[VadSegment] = asyncio.Queue(maxsize=2)
+        work_queue: asyncio.Queue[_WorkItem] = asyncio.Queue(maxsize=2)
         pending_pcm = bytearray()
         pending_ts = 0
+        worker_busy = False
+        last_interim_duration_ms = 0
 
         await ws.send(
             json.dumps(
@@ -188,43 +200,83 @@ async def start_companion_server(
         )
 
         async def worker_loop() -> None:
-            nonlocal recent_context
+            nonlocal recent_context, worker_busy
             while True:
-                segment = await work_queue.get()
+                item = await work_queue.get()
+                worker_busy = True
                 try:
                     t0 = time.monotonic()
                     text = await asyncio.to_thread(
                         engine.transcribe,
-                        segment.pcm_bytes,
+                        item.segment.pcm_bytes,
                         source_lang=source_lang,
                         initial_prompt=recent_context[-60:],
                     )
                     inference_ms = int((time.monotonic() - t0) * 1000)
                     if text and not _is_likely_hallucination(text):
-                        recent_context = f"{recent_context} {text}".strip()[-120:]
-                        await ws.send(
-                            encode_event(
-                                kind="final",
-                                original_text=text,
-                                translated_text="",
-                                inference_ms=inference_ms,
-                                captured_at_ms=segment.captured_at_ms,
+                        if item.is_interim:
+                            if not work_queue.empty():
+                                continue
+                            await ws.send(
+                                encode_event(
+                                    kind="interim",
+                                    original_text=text,
+                                    translated_text="",
+                                    inference_ms=inference_ms,
+                                    captured_at_ms=item.segment.captured_at_ms,
+                                )
                             )
-                        )
+                        else:
+                            recent_context = f"{recent_context} {text}".strip()[-120:]
+                            await ws.send(
+                                encode_event(
+                                    kind="final",
+                                    original_text=text,
+                                    translated_text="",
+                                    inference_ms=inference_ms,
+                                    captured_at_ms=item.segment.captured_at_ms,
+                                )
+                            )
+                except websockets.exceptions.ConnectionClosed:
+                    break
+                except Exception as exc:
+                    print(
+                        f"[SubPulse:Companion] Worker transcription error: {exc}",
+                        flush=True,
+                    )
                 finally:
+                    worker_busy = False
                     work_queue.task_done()
 
         worker_task = asyncio.create_task(worker_loop())
 
-        def enqueue_oldest_drop(segment: VadSegment) -> None:
-            if work_queue.full():
+        def enqueue_oldest_drop(segment: VadSegment, *, is_interim: bool = False) -> None:
+            if is_interim:
+                if worker_busy or not work_queue.empty():
+                    return
                 try:
-                    work_queue.get_nowait()
-                    work_queue.task_done()
-                except asyncio.QueueEmpty:
+                    work_queue.put_nowait(_WorkItem(segment=segment, is_interim=True))
+                except asyncio.QueueFull:
                     pass
+                return
+
+            # Final segments always preempt any queued interim preview
+            drained_finals: list[_WorkItem] = []
+            while not work_queue.empty():
+                try:
+                    queued = work_queue.get_nowait()
+                    work_queue.task_done()
+                    if not queued.is_interim:
+                        drained_finals.append(queued)
+                except asyncio.QueueEmpty:
+                    break
+            for kept in drained_finals[-(work_queue.maxsize - 1) :] if work_queue.maxsize > 1 else []:
+                try:
+                    work_queue.put_nowait(kept)
+                except asyncio.QueueFull:
+                    break
             try:
-                work_queue.put_nowait(segment)
+                work_queue.put_nowait(_WorkItem(segment=segment, is_interim=False))
             except asyncio.QueueFull:
                 pass
 
@@ -239,6 +291,24 @@ async def start_companion_server(
                         next_src = cfg.get("sourceLang")
                         if isinstance(next_src, str) and next_src.strip():
                             source_lang = next_src.strip()
+                        raw_pause = cfg.get("vadPauseMs")
+                        raw_max = cfg.get("vadMaxSegmentMs")
+                        pause_val = (
+                            int(round(raw_pause))
+                            if isinstance(raw_pause, (int, float))
+                            and not isinstance(raw_pause, bool)
+                            and math.isfinite(raw_pause)
+                            else None
+                        )
+                        max_val = (
+                            int(round(raw_max))
+                            if isinstance(raw_max, (int, float))
+                            and not isinstance(raw_max, bool)
+                            and math.isfinite(raw_max)
+                            else None
+                        )
+                        if pause_val is not None or max_val is not None:
+                            vad.update_timing(pause_ms=pause_val, max_segment_ms=max_val)
                     continue
 
                 if isinstance(message, (bytes, bytearray)):
@@ -260,7 +330,22 @@ async def start_companion_server(
                         frame_idx += 1
                         seg = vad.push_frame(chunk, frame_ts)
                         if seg is not None:
-                            enqueue_oldest_drop(seg)
+                            last_interim_duration_ms = 0
+                            enqueue_oldest_drop(seg, is_interim=False)
+                        else:
+                            snapshot = vad.get_active_speech_snapshot(
+                                min_duration_ms=INTERIM_SNAPSHOT_INTERVAL_MS
+                            )
+                            if snapshot is None:
+                                last_interim_duration_ms = 0
+                            elif (
+                                not worker_busy
+                                and work_queue.empty()
+                                and snapshot.duration_ms - last_interim_duration_ms
+                                >= INTERIM_SNAPSHOT_INTERVAL_MS
+                            ):
+                                last_interim_duration_ms = snapshot.duration_ms
+                                enqueue_oldest_drop(snapshot, is_interim=True)
 
                     if offset > 0:
                         del pending_pcm[:offset]

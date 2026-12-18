@@ -38,6 +38,8 @@ type HandshakeOutcome =
       readonly message: string;
     };
 
+const GEMINI_THINKING_LIVE_MODEL_RE = /gemini-(?:2\.5|3)/i;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -230,7 +232,7 @@ export function createGeminiLiveAdapter(
   config: GeminiLiveConfig,
 ): AudioProviderAdapter {
   const nowFn = config.nowMs ?? (() => Date.now());
-  const batchMs = clampFiniteInt(config.batchMs, 80, 20, 500);
+  const batchMs = clampFiniteInt(config.batchMs, 40, 20, 500);
   const batchSamplesTarget = Math.max(
     320,
     Math.round((batchMs * 16000) / 1000),
@@ -607,14 +609,21 @@ export function createGeminiLiveAdapter(
         if (closedByCaller || socket !== ws || proactivelyClosedSockets.has(socket)) {
           return;
         }
+        const generationConfig: Record<string, unknown> = {
+          responseModalities: [useAudioTranscription ? 'AUDIO' : 'TEXT'],
+          temperature: 0.2,
+        };
+        if (useAdvancedSetup) {
+          generationConfig.maxOutputTokens = 256;
+          if (GEMINI_THINKING_LIVE_MODEL_RE.test(activeModel)) {
+            generationConfig.thinkingConfig = { thinkingBudget: 0 };
+          }
+        }
         const setupConfig: Record<string, unknown> = {
           model: activeModel.startsWith('models/')
             ? activeModel
             : `models/${activeModel}`,
-          generationConfig: {
-            responseModalities: [useAudioTranscription ? 'AUDIO' : 'TEXT'],
-            temperature: 0.2,
-          },
+          generationConfig,
           systemInstruction: {
             parts: [{ text: buildSystemPrompt() }],
           },

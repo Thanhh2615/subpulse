@@ -1,4 +1,5 @@
 import {
+  buildLiveTextTranslationPrompt,
   buildTextTranslationPrompt,
   extractTranslationContextConfig,
 } from '../core/prompt-builder';
@@ -33,6 +34,11 @@ export interface TextTranslator {
     items: readonly string[],
     options: TranslateOptions,
   ): Promise<string[]>;
+  translateStream?(
+    text: string,
+    options: TranslateOptions,
+    onPartial?: (partialText: string) => void,
+  ): Promise<string>;
 }
 
 const SEP_PREFIX = '[[SP_SEP_';
@@ -285,6 +291,160 @@ function extractOpenAiContent(payload: unknown): string {
     : '';
 }
 
+function extractOpenAiDeltaContent(payload: unknown): string {
+  if (!isRecord(payload) || !Array.isArray(payload.choices)) {
+    return '';
+  }
+  const firstChoice = payload.choices[0];
+  if (!isRecord(firstChoice)) {
+    return '';
+  }
+  if (isRecord(firstChoice.delta) && typeof firstChoice.delta.content === 'string') {
+    return firstChoice.delta.content;
+  }
+  if (isRecord(firstChoice.message) && typeof firstChoice.message.content === 'string') {
+    return firstChoice.message.content;
+  }
+  return '';
+}
+
+function cleanLiveTranslatedLine(raw: string): string {
+  const stripped = stripOuterCodeFence(raw).replace(/\s+/g, ' ').trim();
+  if (
+    stripped.length >= 2 &&
+    ((stripped.startsWith('"') && stripped.endsWith('"')) ||
+      (stripped.startsWith("'") && stripped.endsWith("'")))
+  ) {
+    return stripped.slice(1, -1).trim();
+  }
+  return stripped;
+}
+
+async function consumeSseTranslationStream(
+  res: Response,
+  extractDelta: (parsed: unknown) => string,
+  onPartial?: (partialText: string) => void,
+): Promise<string> {
+  let accumulated = '';
+  let lastEmitted = '';
+  let seenSseData = false;
+  let reachedDone = false;
+
+  const processLine = (rawLine: string): void => {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith('data:')) {
+      return;
+    }
+    seenSseData = true;
+    const dataStr = line.slice(5).trim();
+    if (!dataStr) {
+      return;
+    }
+    if (dataStr === '[DONE]') {
+      reachedDone = true;
+      return;
+    }
+    try {
+      const parsed: unknown = JSON.parse(dataStr);
+      const delta = extractDelta(parsed);
+      if (!delta) {
+        return;
+      }
+      accumulated += delta;
+      const cleaned = cleanLiveTranslatedLine(accumulated);
+      if (cleaned && cleaned !== lastEmitted) {
+        lastEmitted = cleaned;
+        onPartial?.(cleaned);
+      }
+    } catch {
+      // Ignore malformed/keepalive SSE frames
+    }
+  };
+
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const raw = await res.text();
+    if (raw.includes('data:')) {
+      for (const line of raw.split(/\r?\n/)) {
+        processLine(line);
+      }
+      return cleanLiveTranslatedLine(accumulated);
+    }
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      const single = cleanLiveTranslatedLine(extractDelta(parsed));
+      if (single) {
+        onPartial?.(single);
+      }
+      return single;
+    } catch {
+      return cleanLiveTranslatedLine(raw);
+    }
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let rawFallbackText = '';
+  let streamCompleted = false;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        streamCompleted = true;
+        break;
+      }
+      const chunkText = decoder.decode(value, { stream: true });
+      if (!seenSseData && rawFallbackText.length < 32_768) {
+        rawFallbackText += chunkText;
+      }
+      buffer += chunkText;
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        processLine(line);
+        if (reachedDone) {
+          break;
+        }
+      }
+      if (reachedDone) {
+        break;
+      }
+    }
+    const tail = decoder.decode();
+    if (tail) {
+      if (!seenSseData && rawFallbackText.length < 32_768) {
+        rawFallbackText += tail;
+      }
+      buffer += tail;
+    }
+    if (!reachedDone && buffer.trim()) {
+      for (const line of buffer.split(/\r?\n/)) {
+        processLine(line);
+      }
+    }
+  } finally {
+    if (!streamCompleted) {
+      await reader.cancel().catch(() => {});
+    }
+    reader.releaseLock();
+  }
+
+  if (!seenSseData && !accumulated && rawFallbackText.trim().startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(rawFallbackText.trim());
+      const single = cleanLiveTranslatedLine(extractDelta(parsed));
+      if (single) {
+        onPartial?.(single);
+      }
+      return single;
+    } catch {
+      // Fall through to cleaned accumulated
+    }
+  }
+
+  return cleanLiveTranslatedLine(accumulated);
+}
+
 function extractOpenAiFinishReason(payload: unknown): string | undefined {
   if (!isRecord(payload) || !Array.isArray(payload.choices)) {
     return undefined;
@@ -464,6 +624,62 @@ export function createGeminiFlashTranslator(config: {
         'GeminiFlash',
       );
     },
+
+    async translateStream(
+      text: string,
+      options: TranslateOptions,
+      onPartial?: (partialText: string) => void,
+    ): Promise<string> {
+      const trimmed = text.trim();
+      if (!trimmed) {
+        return '';
+      }
+      if (!config.apiKey) {
+        throw new Error('[SubPulse:GeminiFlash] 401 API key is missing');
+      }
+
+      const rawModel = (config.model?.trim() || 'gemini-2.5-flash').replace(/^models\//, '');
+      const model = encodeURIComponent(rawModel);
+      const streamUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${encodeURIComponent(config.apiKey)}`;
+      const built = buildLiveTextTranslationPrompt({
+        sourceLang: options.sourceLang,
+        targetLang: options.targetLang,
+        text: trimmed,
+        contextLines: options.contextLines,
+        contextPairs: options.contextPairs,
+        translationContext: options.translationContext ?? config.translationContext,
+      });
+
+      const res = await fetchFn(streamUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: options.signal,
+        body: JSON.stringify({
+          systemInstruction: {
+            parts: [{ text: built.systemPrompt }],
+          },
+          contents: [{ role: 'user', parts: [{ text: built.userPrompt }] }],
+          generationConfig: {
+            temperature: 0.1,
+            maxOutputTokens: 256,
+            ...(GEMINI_THINKING_MODEL_RE.test(rawModel)
+              ? { thinkingConfig: { thinkingBudget: 0 } }
+              : {}),
+          },
+        }),
+      });
+
+      if (!res.ok) {
+        const detail = await extractHttpErrorDetail(res);
+        throw new TranslatorHttpError(
+          `[SubPulse:GeminiFlash] HTTP ${res.status}${detail ? `: ${detail}` : ''}`,
+          res.status,
+          getRetryAfterOn429(res),
+        );
+      }
+
+      return consumeSseTranslationStream(res, extractGeminiCandidateText, onPartial);
+    },
   };
 }
 
@@ -642,6 +858,118 @@ export function createOpenAICompatibleTranslator(config: {
         0,
         'OpenAICompat',
       );
+    },
+
+    async translateStream(
+      text: string,
+      options: TranslateOptions,
+      onPartial?: (partialText: string) => void,
+    ): Promise<string> {
+      const trimmed = text.trim();
+      if (!trimmed) {
+        return '';
+      }
+      const trimmedBase = config.baseUrl.replace(/\/+$/, '');
+      const url = `${trimmedBase}/chat/completions`;
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (config.apiKey) {
+        headers.Authorization = `Bearer ${config.apiKey}`;
+      }
+
+      const configuredModel = config.model || 'llama-3.1-8b-instant';
+      const cacheKey = `${trimmedBase}|${configuredModel}`;
+      const built = buildLiveTextTranslationPrompt({
+        sourceLang: options.sourceLang,
+        targetLang: options.targetLang,
+        text: trimmed,
+        contextLines: options.contextLines,
+        contextPairs: options.contextPairs,
+        translationContext: options.translationContext ?? config.translationContext,
+      });
+
+      const sendStreamCompletion = async (modelId: string): Promise<Response> => {
+        const compatKey = `${trimmedBase}|${modelId}`;
+        const shouldSuppressThinking =
+          OPENAI_REASONING_MODEL_RE.test(modelId) && !isNoThinkingCached(compatKey);
+
+        const postStream = (includeReasoningEffort: boolean): Promise<Response> =>
+          fetchFn(url, {
+            method: 'POST',
+            headers,
+            signal: options.signal,
+            body: JSON.stringify({
+              model: modelId,
+              temperature: 0.1,
+              max_tokens: 256,
+              stream: true,
+              messages: [
+                { role: 'system', content: built.systemPrompt },
+                { role: 'user', content: built.userPrompt },
+              ],
+              ...(includeReasoningEffort ? { reasoning_effort: 'none' } : {}),
+            }),
+          });
+
+        const firstRes = await postStream(shouldSuppressThinking);
+        if (firstRes.status === 400 && shouldSuppressThinking) {
+          void firstRes.body?.cancel?.().catch(() => {});
+          setLruEntry(noThinkingCompatCache, compatKey, true, MAX_THINKING_COMPAT_CACHE);
+          return postStream(false);
+        }
+        return firstRes;
+      };
+
+      const activeModel = resolvedCompatModels.get(cacheKey) ?? configuredModel;
+      let res = await sendStreamCompletion(activeModel);
+      if (res.status === 404 || res.status === 429) {
+        resolvedCompatModels.delete(cacheKey);
+        let lastStatus = res.status;
+        let lastDetail = await extractHttpErrorDetail(res);
+        let lastRetryAfterMs = getRetryAfterOn429(res);
+        const fallbackModels = await discoverFallbackCompatModels(
+          trimmedBase,
+          headers.Authorization,
+          activeModel,
+          options.signal,
+        );
+        for (const candidate of fallbackModels) {
+          const candidateRes = await sendStreamCompletion(candidate);
+          if (candidateRes.ok) {
+            cacheResolvedCompatModel(cacheKey, candidate);
+            res = candidateRes;
+            break;
+          }
+          lastStatus = candidateRes.status;
+          lastDetail = await extractHttpErrorDetail(candidateRes);
+          lastRetryAfterMs = getRetryAfterOn429(candidateRes);
+          if (candidateRes.status === 401 || candidateRes.status === 403) {
+            throw new TranslatorHttpError(
+              `[SubPulse:OpenAICompat] HTTP ${lastStatus}${lastDetail ? `: ${lastDetail}` : ''}`,
+              lastStatus,
+            );
+          }
+        }
+        if (!res.ok) {
+          throw new TranslatorHttpError(
+            `[SubPulse:OpenAICompat] HTTP ${lastStatus}${lastDetail ? `: ${lastDetail}` : ''}`,
+            lastStatus,
+            lastRetryAfterMs,
+          );
+        }
+      }
+
+      if (!res.ok) {
+        const detail = await extractHttpErrorDetail(res);
+        throw new TranslatorHttpError(
+          `[SubPulse:OpenAICompat] HTTP ${res.status}${detail ? `: ${detail}` : ''}`,
+          res.status,
+          getRetryAfterOn429(res),
+        );
+      }
+
+      return consumeSseTranslationStream(res, extractOpenAiDeltaContent, onPartial);
     },
   };
 }

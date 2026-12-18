@@ -28,6 +28,9 @@ export interface WhisperVadConfig {
   readonly nowMs?: () => number;
 }
 
+const OPENAI_STREAM_TRANSCRIBE_RE = /gpt-.*transcribe/i;
+const MAX_SESSION_TRANSLATION_CACHE = 128;
+
 const HALLUCINATION_PATTERNS: readonly RegExp[] = [
   /^[\s♪♫.,!?…\-_'"()[\]]+$/,
   /thank\s+you\s+(for\s+)?watching/i,
@@ -43,6 +46,14 @@ const HALLUCINATION_PATTERNS: readonly RegExp[] = [
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function normalizeCacheKey(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[\p{P}\p{S}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 export function isLikelyHallucination(text: string): boolean {
@@ -65,6 +76,127 @@ export function isLikelyHallucination(text: string): boolean {
   return false;
 }
 
+async function extractTranscribedText(
+  res: Response,
+  expectStream: boolean,
+): Promise<string> {
+  const contentType = res.headers?.get?.('content-type') ?? '';
+  const shouldParseSse =
+    expectStream || /text\/event-stream/i.test(contentType);
+
+  if (!shouldParseSse) {
+    const data: unknown = await res.json();
+    return isRecord(data) && typeof data.text === 'string' ? data.text.trim() : '';
+  }
+
+  let deltaAccumulated = '';
+  let doneText = '';
+  let seenSse = false;
+
+  const processLine = (rawLine: string): void => {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith('data:')) {
+      return;
+    }
+    seenSse = true;
+    const dataStr = line.slice(5).trim();
+    if (!dataStr || dataStr === '[DONE]') {
+      return;
+    }
+    try {
+      const parsed: unknown = JSON.parse(dataStr);
+      if (!isRecord(parsed)) {
+        return;
+      }
+      if (parsed.type === 'transcript.text.delta' && typeof parsed.delta === 'string') {
+        deltaAccumulated += parsed.delta;
+      } else if (
+        parsed.type === 'transcript.text.done' &&
+        typeof parsed.text === 'string'
+      ) {
+        doneText = parsed.text;
+      } else if (typeof parsed.text === 'string') {
+        doneText = parsed.text;
+      }
+    } catch {
+      // Ignore malformed SSE lines
+    }
+  };
+
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const raw = await res.text();
+    if (raw.includes('data:')) {
+      for (const line of raw.split(/\r?\n/)) {
+        processLine(line);
+      }
+      return (doneText || deltaAccumulated).trim();
+    }
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return isRecord(parsed) && typeof parsed.text === 'string'
+        ? parsed.text.trim()
+        : '';
+    } catch {
+      return raw.trim();
+    }
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let rawFallback = '';
+  let completed = false;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      const chunk = decoder.decode(value, { stream: true });
+      if (!seenSse && rawFallback.length < 65_536) {
+        rawFallback += chunk;
+      }
+      buffer += chunk;
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        processLine(line);
+      }
+    }
+    const tail = decoder.decode();
+    if (tail) {
+      if (!seenSse && rawFallback.length < 65_536) {
+        rawFallback += tail;
+      }
+      buffer += tail;
+    }
+    if (buffer.trim()) {
+      for (const line of buffer.split(/\r?\n/)) {
+        processLine(line);
+      }
+    }
+  } finally {
+    if (!completed) {
+      await reader.cancel().catch(() => {});
+    }
+    reader.releaseLock();
+  }
+
+  if (!seenSse && !doneText && !deltaAccumulated && rawFallback.trim().startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(rawFallback.trim());
+      if (isRecord(parsed) && typeof parsed.text === 'string') {
+        return parsed.text.trim();
+      }
+    } catch {
+      // Fall through
+    }
+  }
+
+  return (doneText || deltaAccumulated).trim();
+}
+
 export function createWhisperVadAdapter(
   config: WhisperVadConfig,
 ): AudioProviderAdapter {
@@ -73,10 +205,14 @@ export function createWhisperVadAdapter(
 
   let sourceLang = config.sourceLang;
   let targetLang = config.targetLang;
+  let languageEpoch = 0;
   let callbacks: AudioAdapterCallbacks | null = null;
   let closed = false;
   let recentContextPairs: BilingualContextPair[] = [];
-  let activeController: AbortController | null = null;
+  const activeControllers = new Set<AbortController>();
+  const translationCache = new Map<string, string>();
+  let segmentSeq = 0;
+  let lastEmittedSeq = 0;
   const contextWindowSize = config.translationContext?.contextWindowSize ?? 4;
   const trimmedApiKey = config.apiKey.trim();
   const requestTimeoutMs = 15_000;
@@ -88,12 +224,51 @@ export function createWhisperVadAdapter(
   const fallbackModel =
     config.providerId === 'groq-whisper' ? 'whisper-large-v3-turbo' : 'whisper-1';
   const model = config.model?.trim() || fallbackModel;
+  const useOpenAiStreaming =
+    config.providerId === 'openai-whisper' && OPENAI_STREAM_TRANSCRIBE_RE.test(model);
 
   function emit(ev: ProviderEvent): void {
     if (closed) {
       return;
     }
     callbacks?.onEvent(ev);
+  }
+
+  function cacheGet(source: string): string | undefined {
+    const key = normalizeCacheKey(source);
+    if (!key) {
+      return undefined;
+    }
+    const hit = translationCache.get(key);
+    if (hit !== undefined) {
+      translationCache.delete(key);
+      translationCache.set(key, hit);
+    }
+    return hit;
+  }
+
+  function cachePut(source: string, translated: string): void {
+    const key = normalizeCacheKey(source);
+    const value = translated.trim();
+    if (!key || !value) {
+      return;
+    }
+    if (translationCache.has(key)) {
+      translationCache.delete(key);
+    } else if (translationCache.size >= MAX_SESSION_TRANSLATION_CACHE) {
+      const oldest = translationCache.keys().next().value;
+      if (oldest !== undefined) {
+        translationCache.delete(oldest);
+      }
+    }
+    translationCache.set(key, value);
+  }
+
+  function abortAllActive(): void {
+    for (const ctrl of activeControllers) {
+      ctrl.abort();
+    }
+    activeControllers.clear();
   }
 
   return {
@@ -119,13 +294,19 @@ export function createWhisperVadAdapter(
         return;
       }
 
+      const seq = ++segmentSeq;
+      const reqEpoch = languageEpoch;
       const wavBytes = encodePcm16ToWav(segment.pcm, 16000);
       const copyBuf = new ArrayBuffer(wavBytes.byteLength);
       new Uint8Array(copyBuf).set(wavBytes);
       const form = new FormData();
       form.append('file', new Blob([copyBuf], { type: 'audio/wav' }), 'segment.wav');
       form.append('model', model);
-      form.append('response_format', 'json');
+      if (useOpenAiStreaming) {
+        form.append('stream', 'true');
+      } else {
+        form.append('response_format', 'json');
+      }
       form.append('temperature', '0');
       if (sourceLang && sourceLang !== 'auto') {
         form.append('language', sourceLang);
@@ -139,7 +320,7 @@ export function createWhisperVadAdapter(
       }
 
       const controller = new AbortController();
-      activeController = controller;
+      activeControllers.add(controller);
       const timeoutId = setTimeout(() => controller.abort(), requestTimeoutMs);
 
       try {
@@ -150,11 +331,13 @@ export function createWhisperVadAdapter(
           signal: controller.signal,
         });
 
-        if (closed) {
+        if (closed || controller.signal.aborted || reqEpoch !== languageEpoch) {
+          void res.body?.cancel?.().catch(() => {});
           return;
         }
 
         if (res.status === 401 || res.status === 403) {
+          void res.body?.cancel?.().catch(() => {});
           emit({
             kind: 'error',
             code: 'AUTH_REQUIRED',
@@ -164,6 +347,7 @@ export function createWhisperVadAdapter(
         }
 
         if (!res.ok) {
+          void res.body?.cancel?.().catch(() => {});
           emit({
             kind: 'error',
             code: 'CONNECTION_ERROR',
@@ -172,31 +356,83 @@ export function createWhisperVadAdapter(
           return;
         }
 
-        const data: unknown = await res.json();
-        if (closed) {
+        const rawText = await extractTranscribedText(res, useOpenAiStreaming);
+        if (
+          closed ||
+          controller.signal.aborted ||
+          reqEpoch !== languageEpoch ||
+          seq < lastEmittedSeq
+        ) {
           return;
         }
-        const rawText =
-          isRecord(data) && typeof data.text === 'string' ? data.text.trim() : '';
 
         if (!rawText || isLikelyHallucination(rawText)) {
           return;
         }
 
-        const contextLines = recentContextPairs.map((p) => p.original);
-        const [translated] = await config.translator.translateBatch([rawText], {
-          sourceLang,
-          targetLang,
-          contextLines,
-          contextPairs: recentContextPairs,
-          translationContext: config.translationContext,
-          signal: controller.signal,
-        });
-        if (closed) {
+        let translated = cacheGet(rawText) ?? '';
+        if (!translated) {
+          const contextLines = recentContextPairs.map((p) => p.original);
+          const translateOptions = {
+            sourceLang,
+            targetLang,
+            contextLines,
+            contextPairs: recentContextPairs,
+            translationContext: config.translationContext,
+            signal: controller.signal,
+          };
+          if (typeof config.translator.translateStream === 'function') {
+            let lastPartial = '';
+            translated = await config.translator.translateStream(
+              rawText,
+              translateOptions,
+              (partial) => {
+                if (
+                  closed ||
+                  controller.signal.aborted ||
+                  reqEpoch !== languageEpoch ||
+                  seq !== segmentSeq ||
+                  seq <= lastEmittedSeq ||
+                  !partial ||
+                  partial === lastPartial
+                ) {
+                  return;
+                }
+                lastPartial = partial;
+                emit({
+                  kind: 'interim',
+                  originalText: rawText,
+                  translatedText: partial,
+                  stableText: partial,
+                  unstableText: '',
+                  latencyMs: Math.max(0, Math.round(nowFn() - segment.capturedAtMs)),
+                  telemetryMode: 'LIVE',
+                });
+              },
+            );
+          } else {
+            const [batchTranslated] = await config.translator.translateBatch(
+              [rawText],
+              translateOptions,
+            );
+            translated = batchTranslated ?? '';
+          }
+          if (translated.trim() && !closed && !controller.signal.aborted && reqEpoch === languageEpoch) {
+            cachePut(rawText, translated);
+          }
+        }
+
+        if (
+          closed ||
+          controller.signal.aborted ||
+          reqEpoch !== languageEpoch ||
+          seq < lastEmittedSeq
+        ) {
           return;
         }
 
-        const finalTranslated = (translated || rawText).trim();
+        lastEmittedSeq = seq;
+        const finalTranslated = translated.trim() || rawText;
         recentContextPairs = pushBilingualContext(
           recentContextPairs,
           { original: rawText, translated: finalTranslated },
@@ -211,15 +447,21 @@ export function createWhisperVadAdapter(
           telemetryMode: 'LIVE',
         });
       } catch (err: unknown) {
-        if (closed) {
+        if (closed || reqEpoch !== languageEpoch) {
           return;
         }
         if (err instanceof Error && err.name === 'AbortError') {
+          if (seq < lastEmittedSeq) {
+            return;
+          }
           emit({
             kind: 'error',
             code: 'CONNECTION_ERROR',
             message: '[SubPulse:WhisperVad] Transcription request timed out',
           });
+          return;
+        }
+        if (seq < lastEmittedSeq) {
           return;
         }
         emit({
@@ -232,13 +474,16 @@ export function createWhisperVadAdapter(
         });
       } finally {
         clearTimeout(timeoutId);
-        if (activeController === controller) {
-          activeController = null;
-        }
+        activeControllers.delete(controller);
       }
     },
 
     updateLanguages(nextSource: string, nextTarget: string): void {
+      if (nextSource !== sourceLang || nextTarget !== targetLang) {
+        languageEpoch += 1;
+        translationCache.clear();
+        abortAllActive();
+      }
       if (nextTarget !== targetLang) {
         recentContextPairs = [];
       }
@@ -249,8 +494,8 @@ export function createWhisperVadAdapter(
     close(): void {
       closed = true;
       recentContextPairs = [];
-      activeController?.abort();
-      activeController = null;
+      translationCache.clear();
+      abortAllActive();
     },
   };
 }

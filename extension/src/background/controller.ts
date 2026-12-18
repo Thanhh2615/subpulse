@@ -19,12 +19,16 @@ import type {
   SubPulseSettings,
   TabStatusResponse,
   TranslateBatchResponse,
+  VodContentWindowRequest,
+  VodProcessWindowRequest,
+  VodProcessWindowResponse,
 } from '../shared/types';
 import {
   buildTranslationCacheKey,
   type TranslationCache,
   type TranslationCacheEntry,
 } from './translation-cache';
+import type { VodHeaderRuleService } from './vod-header-rules';
 
 export interface StartOffscreenResult {
   readonly ok: boolean;
@@ -74,6 +78,13 @@ export interface BackgroundDeps {
     contextPairs?: readonly BilingualContextPair[],
     pageContext?: PageContextInfo | null,
   ) => Promise<readonly string[]>;
+  readonly vodHeaderRules?: VodHeaderRuleService;
+  readonly isTabActive?: (tabId: number) => Promise<boolean>;
+  readonly processOffscreenVodWindow?: (
+    request: VodProcessWindowRequest,
+    settings: SubPulseSettings,
+  ) => Promise<VodProcessWindowResponse>;
+  readonly cancelOffscreenVodTab?: (tabId: number) => Promise<void>;
   readonly translationCache?: TranslationCache;
 }
 
@@ -104,6 +115,14 @@ export interface BackgroundController {
     senderTabId?: number,
     tabPageContext?: PageContextInfo | null,
   ): Promise<TranslateBatchResponse>;
+  handleVodProcessWindow(
+    tabId: number,
+    frameId: number,
+    request: VodContentWindowRequest,
+    senderTabActive?: boolean,
+    senderTabUrl?: string,
+  ): Promise<VodProcessWindowResponse>;
+  handleVodCancelTab(tabId: number, frameId?: number): Promise<void>;
   handleStartCapture(tabId: number): Promise<TabStatusResponse>;
   handleStopCapture(tabId?: number): Promise<TabStatusResponse>;
   handleOffscreenEvent(tabId: number, payload: HudSubtitlePayload): Promise<void>;
@@ -133,6 +152,34 @@ function isInjectableWebUrl(url?: string): boolean {
   return Boolean(url && (url.startsWith('http://') || url.startsWith('https://')));
 }
 
+const MAX_MSE_INIT_BYTES = 262_144;
+const MAX_MSE_SEGMENT_BYTES = 4_194_304;
+
+function estimateBase64ByteLength(raw: string): number {
+  const cleaned = raw.trim();
+  if (!cleaned) {
+    return 0;
+  }
+  const pad = cleaned.endsWith('==') ? 2 : cleaned.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((cleaned.length * 3) / 4) - pad);
+}
+
+function normalizeVodNavKey(rawUrl?: string): string {
+  if (!rawUrl) {
+    return '';
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.hash = '';
+    if (parsed.searchParams.has('v')) {
+      parsed.searchParams.delete('t');
+    }
+    return parsed.href;
+  } catch {
+    return rawUrl;
+  }
+}
+
 function isVadSegmentProvider(provider: SubPulseSettings['audioProvider']): boolean {
   return (
     provider === 'gemini-audio-vad' ||
@@ -154,8 +201,12 @@ function hasAudioPipelineRelevantChange(
   const usesVadPause =
     usesVadSegments ||
     next.audioProvider === 'gemini-live' ||
-    next.audioProvider === 'deepgram-live';
-  const usesVadMax = usesVadSegments || next.audioProvider === 'gemini-live';
+    next.audioProvider === 'deepgram-live' ||
+    next.audioProvider === 'local-companion';
+  const usesVadMax =
+    usesVadSegments ||
+    next.audioProvider === 'gemini-live' ||
+    next.audioProvider === 'local-companion';
   return (
     prev.audioProvider !== next.audioProvider ||
     prev.textTranslator !== next.textTranslator ||
@@ -217,6 +268,52 @@ export function createBackgroundController(
   let settingsSwapGeneration = 0;
   let captureLifecycleChain: Promise<void> = Promise.resolve();
   const removedTabIds = new Set<number>();
+
+  interface VodTabJobState {
+    generation: number;
+    frameId: number;
+    inFlight: boolean;
+    lastNavKey: string;
+  }
+  const vodTabJobs = new Map<number, VodTabJobState>();
+  let lastVodSourceLang: string | null = null;
+
+  function ensureVodTabJob(tabId: number): VodTabJobState {
+    let entry = vodTabJobs.get(tabId);
+    if (!entry) {
+      entry = { generation: 0, frameId: 0, inFlight: false, lastNavKey: '' };
+      vodTabJobs.set(tabId, entry);
+    }
+    return entry;
+  }
+
+  async function cancelVodForTab(tabId: number, expectedFrameId?: number): Promise<void> {
+    const entry = vodTabJobs.get(tabId);
+    if (expectedFrameId !== undefined) {
+      if (!entry || entry.frameId !== expectedFrameId) {
+        return;
+      }
+    }
+    if (entry) {
+      entry.generation += 1;
+      entry.inFlight = false;
+    }
+    await deps.cancelOffscreenVodTab?.(tabId).catch(() => {});
+    await deps.vodHeaderRules?.clearRuleForTab(tabId).catch(() => {});
+  }
+
+  async function cancelAllVodJobs(): Promise<void> {
+    const tabIds = Array.from(vodTabJobs.keys());
+    for (const tabId of tabIds) {
+      const entry = vodTabJobs.get(tabId);
+      if (entry) {
+        entry.generation += 1;
+        entry.inFlight = false;
+      }
+      await deps.cancelOffscreenVodTab?.(tabId).catch(() => {});
+    }
+    await deps.vodHeaderRules?.clearAllRules().catch(() => {});
+  }
 
   function runSerializedCapture<T>(fn: () => Promise<T>): Promise<T> {
     const next = captureLifecycleChain.then(fn, fn);
@@ -526,6 +623,15 @@ export function createBackgroundController(
       sanitizeSettings({ ...current, ...safePatch }),
     );
     if (
+      !next.enabled ||
+      !next.experimentalVodLookahead ||
+      next.mode === 'subtitles' ||
+      (lastVodSourceLang !== null && lastVodSourceLang !== next.sourceLang)
+    ) {
+      await cancelAllVodJobs();
+    }
+    lastVodSourceLang = next.sourceLang;
+    if (
       patch.enabled === false &&
       capturingTabId !== null &&
       (senderTabId === undefined || senderTabId === capturingTabId)
@@ -715,6 +821,7 @@ export function createBackgroundController(
     },
 
     async handleFrameRemoved(tabId: number, frameId: number): Promise<void> {
+      await cancelVodForTab(tabId, frameId);
       if (fallbackAudioFrameTabId === tabId && frameId === 0) {
         fallbackAudioFrameTabId = null;
       }
@@ -743,6 +850,8 @@ export function createBackgroundController(
       removedTabIds.add(tabId);
       fallbackHudRevealTabIds.delete(tabId);
       reportedTabs.delete(tabId);
+      await cancelVodForTab(tabId);
+      vodTabJobs.delete(tabId);
       return runSerializedCapture(async () => {
         await reconcileCaptureState();
         if (fallbackAudioFrameTabId === tabId) {
@@ -759,6 +868,11 @@ export function createBackgroundController(
     async handleTabNavigated(tabId: number, url?: string): Promise<void> {
       fallbackHudRevealTabIds.delete(tabId);
       reportedTabs.delete(tabId);
+      await cancelVodForTab(tabId);
+      const vodJob = vodTabJobs.get(tabId);
+      if (vodJob) {
+        vodJob.lastNavKey = normalizeVodNavKey(url);
+      }
       return runSerializedCapture(async () => {
         await reconcileCaptureState();
         arbiter.removeTab(tabId);
@@ -839,6 +953,14 @@ export function createBackgroundController(
 
     async handleTabUrlChanged(tabId: number, url?: string): Promise<void> {
       await reconcileCaptureState();
+      const nextNavKey = normalizeVodNavKey(url);
+      const vodJob = vodTabJobs.get(tabId);
+      if (vodJob && nextNavKey && vodJob.lastNavKey && nextNavKey !== vodJob.lastNavKey) {
+        vodJob.lastNavKey = nextNavKey;
+        await cancelVodForTab(tabId);
+      } else if (vodJob && nextNavKey && !vodJob.lastNavKey) {
+        vodJob.lastNavKey = nextNavKey;
+      }
       const state = tabStates.get(tabId);
       if (state) {
         state.pageContext = null;
@@ -981,6 +1103,150 @@ export function createBackgroundController(
           error: message,
         };
       }
+    },
+
+    async handleVodProcessWindow(
+      tabId: number,
+      frameId: number,
+      request: VodContentWindowRequest,
+      senderTabActive?: boolean,
+      senderTabUrl?: string,
+    ): Promise<VodProcessWindowResponse> {
+      if (tabId <= 0 || removedTabIds.has(tabId) || senderTabActive === false) {
+        return {
+          ok: false,
+          errorCode: 'CANCELLED',
+          error: '[SubPulse:Background] VOD job skipped for inactive or invalid tab',
+        };
+      }
+      if (!deps.processOffscreenVodWindow) {
+        return {
+          ok: false,
+          errorCode: 'TRANSCRIBE_FAILED',
+          error: '[SubPulse:Background] Offscreen VOD runner is not configured',
+        };
+      }
+
+      if (request.source.kind === 'mse-segment') {
+        const initBytes = estimateBase64ByteLength(request.source.initBase64);
+        const segBytes = estimateBase64ByteLength(request.source.segmentBase64);
+        if (
+          initBytes > MAX_MSE_INIT_BYTES ||
+          segBytes <= 0 ||
+          segBytes > MAX_MSE_SEGMENT_BYTES
+        ) {
+          return {
+            ok: false,
+            errorCode: 'CODEC_UNSUPPORTED',
+            error: '[SubPulse:Background] MSE audio payload exceeds size limits',
+          };
+        }
+      }
+
+      const vodJob = ensureVodTabJob(tabId);
+      const prevInFlight = vodJob.inFlight;
+      const myGen = ++vodJob.generation;
+      vodJob.frameId = frameId;
+      vodJob.inFlight = true;
+      const navUrl =
+        request.source.kind !== 'mse-segment' && request.source.pageUrl
+          ? request.source.pageUrl
+          : senderTabUrl;
+      if (navUrl) {
+        vodJob.lastNavKey = normalizeVodNavKey(navUrl);
+      }
+
+      const isStale = (): boolean =>
+        removedTabIds.has(tabId) || vodTabJobs.get(tabId)?.generation !== myGen;
+
+      try {
+        if (prevInFlight) {
+          await deps.cancelOffscreenVodTab?.(tabId).catch(() => {});
+          if (isStale()) {
+            return { ok: false, errorCode: 'CANCELLED', error: 'VOD job superseded' };
+          }
+        }
+
+        if (deps.isTabActive) {
+          const active = await deps.isTabActive(tabId).catch(() => false);
+          if (!active || isStale()) {
+            return { ok: false, errorCode: 'CANCELLED', error: 'Tab is no longer active' };
+          }
+        }
+
+        const settings = await deps.loadSettings();
+        lastVodSourceLang = settings.sourceLang;
+        if (
+          isStale() ||
+          !settings.enabled ||
+          !settings.experimentalVodLookahead ||
+          settings.mode === 'subtitles'
+        ) {
+          return {
+            ok: false,
+            errorCode: 'CANCELLED',
+            error: '[SubPulse:Background] VOD Audio Lookahead is disabled or superseded',
+          };
+        }
+
+        if (
+          (request.source.kind === 'direct-url' || request.source.kind === 'hls') &&
+          request.source.pageUrl &&
+          deps.vodHeaderRules
+        ) {
+          await deps.vodHeaderRules.ensureRuleForTab(
+            tabId,
+            request.source.url,
+            request.source.pageUrl,
+            settings,
+          );
+          if (isStale()) {
+            const latestJob = vodTabJobs.get(tabId);
+            if (!latestJob || !latestJob.inFlight) {
+              await deps.vodHeaderRules.clearRuleForTab(tabId).catch(() => {});
+            }
+            return { ok: false, errorCode: 'CANCELLED', error: 'VOD job cancelled' };
+          }
+        }
+
+        await deps.ensureOffscreenDocument();
+        if (isStale()) {
+          return { ok: false, errorCode: 'CANCELLED', error: 'VOD job cancelled' };
+        }
+
+        const response = await deps.processOffscreenVodWindow(
+          {
+            ...request,
+            tabId,
+          },
+          settings,
+        );
+        if (isStale()) {
+          return { ok: false, errorCode: 'CANCELLED', error: 'VOD job cancelled' };
+        }
+        return response;
+      } catch (err: unknown) {
+        if (isStale()) {
+          return { ok: false, errorCode: 'CANCELLED', error: 'VOD job cancelled' };
+        }
+        return {
+          ok: false,
+          errorCode: 'TRANSCRIBE_FAILED',
+          error:
+            err instanceof Error
+              ? err.message
+              : '[SubPulse:Background] VOD window processing failed',
+        };
+      } finally {
+        const latest = vodTabJobs.get(tabId);
+        if (latest && latest.generation === myGen) {
+          latest.inFlight = false;
+        }
+      }
+    },
+
+    async handleVodCancelTab(tabId: number, frameId?: number): Promise<void> {
+      await cancelVodForTab(tabId, frameId);
     },
 
     async handleStartCapture(tabId: number): Promise<TabStatusResponse> {
@@ -1195,6 +1461,15 @@ export function createBackgroundController(
     },
 
     async handleExternalSettingsUpdate(next: SubPulseSettings): Promise<void> {
+      if (
+        !next.enabled ||
+        !next.experimentalVodLookahead ||
+        next.mode === 'subtitles' ||
+        (lastVodSourceLang !== null && lastVodSourceLang !== next.sourceLang)
+      ) {
+        await cancelAllVodJobs();
+      }
+      lastVodSourceLang = next.sourceLang;
       await reconcileCaptureState();
       if (capturingTabId === null) {
         return;

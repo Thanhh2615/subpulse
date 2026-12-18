@@ -525,4 +525,58 @@ describe('createLookaheadScheduler', () => {
     scheduler.updatePlaybackTime(20);
     expect(translateBatch).toHaveBeenCalledTimes(callsBeforeDispose);
   });
+
+  it('mergeCues appends upcoming VOD cues without aborting in-flight translations of earlier cues', async () => {
+    const batch1Deferred = makeDeferred<string[]>();
+    const signals: AbortSignal[] = [];
+    let callNum = 0;
+
+    const translateBatch = vi.fn((items: readonly string[], _ctx: readonly string[], signal: AbortSignal) => {
+      callNum += 1;
+      signals.push(signal);
+      if (callNum === 1) {
+        return batch1Deferred.promise;
+      }
+      return Promise.resolve(items.map((s) => `VI:${s}`));
+    });
+
+    const scheduler = createLookaheadScheduler({
+      translateBatch,
+      lookaheadSeconds: 30,
+      batchSize: 2,
+      contextSize: 1,
+    });
+
+    // Window 1 cues start translating
+    scheduler.setCues(
+      [
+        { startSec: 0, endSec: 3, text: 'Win1 A' },
+        { startSec: 4, endSec: 7, text: 'Win1 B' },
+      ],
+      0,
+    );
+    expect(translateBatch).toHaveBeenCalledTimes(1);
+    expect(signals[0]?.aborted).toBe(false);
+
+    // Window 2 cues arrive while Window 1 batch is still in-flight, and normalizeAndSortCues
+    // trimmed the boundary cue's endSec (7 -> 6.8) -> MUST STILL NOT abort batch 1!
+    scheduler.mergeCues(
+      [
+        { startSec: 0, endSec: 3, text: 'Win1 A' },
+        { startSec: 4, endSec: 6.8, text: 'Win1 B' },
+        { startSec: 6.8, endSec: 12, text: 'Win2 C' },
+      ],
+      1,
+    );
+    expect(signals[0]?.aborted).toBe(false);
+
+    // Resolve batch 1 -> automatically chains batch 2 for Win2 C without repeating Win1
+    batch1Deferred.resolve(['VI:Win1 A', 'VI:Win1 B']);
+    await vi.waitFor(() => {
+      expect(scheduler.updatePlaybackTime(9)?.translatedText).toBe('VI:Win2 C');
+    });
+    expect(scheduler.updatePlaybackTime(1)?.translatedText).toBe('VI:Win1 A');
+    expect(translateBatch).toHaveBeenCalledTimes(2);
+    scheduler.dispose();
+  });
 });

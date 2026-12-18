@@ -11,6 +11,9 @@
     "test:watch": "vitest",
     "icons": "node scripts/generate-icons.mjs"
   },
+  "dependencies": {
+    "mediabunny": "^1.66.8"
+  },
   "devDependencies": {
     "@types/chrome": "^0.0.312",
     "@types/node": "^22.14.0",

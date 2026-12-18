@@ -138,7 +138,9 @@ class StreamingEnergyVad:
                     self._pre_roll.extend(self._onset_buffer)
                     self._onset_buffer.clear()
                 self._pre_roll.append(frame)
-                if len(self._pre_roll) > self._pre_roll_frames:
+                if self._pre_roll_frames <= 0:
+                    self._pre_roll.clear()
+                elif len(self._pre_roll) > self._pre_roll_frames:
                     self._pre_roll = self._pre_roll[-self._pre_roll_frames :]
                 return None
 
@@ -185,6 +187,29 @@ class StreamingEnergyVad:
             return self._emit_valley_split()
 
         return None
+
+    def update_timing(
+        self,
+        *,
+        pause_ms: Optional[int] = None,
+        max_segment_ms: Optional[int] = None,
+    ) -> None:
+        if pause_ms is not None:
+            clamped_pause = max(180, min(1200, int(pause_ms)))
+            self._pause_frames_limit = max(3, round(clamped_pause / self._frame_ms))
+        if max_segment_ms is not None:
+            clamped_max = max(1200, min(4500, int(max_segment_ms)))
+            self._max_segment_frames = max(20, round(clamped_max / self._frame_ms))
+
+    def get_active_speech_snapshot(self, min_duration_ms: int = 650) -> Optional[VadSegment]:
+        if not self._in_speech or not self._active_frames:
+            return None
+        if self._active_voiced_frames < self._min_speech_frames:
+            return None
+        duration_ms = len(self._active_frames) * self._frame_ms
+        if duration_ms < max(200, min_duration_ms):
+            return None
+        return self._build_segment(list(self._active_frames), "interim")
 
     def reset(self) -> None:
         self._pre_roll.clear()
@@ -283,6 +308,14 @@ class SileroVerifiedVad(StreamingEnergyVad):
         if self._speech_verifier(segment.pcm_bytes) < self._speech_prob_threshold:
             return None
         return segment
+
+    def get_active_speech_snapshot(self, min_duration_ms: int = 650) -> Optional[VadSegment]:
+        snapshot = super().get_active_speech_snapshot(min_duration_ms=min_duration_ms)
+        if snapshot is None or self._speech_verifier is None:
+            return snapshot
+        if self._speech_verifier(snapshot.pcm_bytes) < self._speech_prob_threshold:
+            return None
+        return snapshot
 
 
 def create_streaming_vad(*, prefer_silero: bool = True, **kwargs) -> StreamingEnergyVad:

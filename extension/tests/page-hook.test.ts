@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 interface PostedMessageRecord {
   readonly data: unknown;
   readonly targetOrigin: string;
+  readonly transfer?: readonly Transferable[];
 }
 
 describe('page-hook', () => {
@@ -16,6 +17,9 @@ describe('page-hook', () => {
   const origRemoveEventListener = window.removeEventListener.bind(window);
   const origGetEntriesByType = performance.getEntriesByType?.bind(performance);
   const origPerformanceObserver = Reflect.get(globalThis, 'PerformanceObserver');
+  const origMediaSource = Reflect.get(globalThis, 'MediaSource');
+  const origSourceBuffer = Reflect.get(globalThis, 'SourceBuffer');
+  const origSetMediaKeys = HTMLMediaElement.prototype.setMediaKeys;
 
   let trackedListeners: Array<{
     readonly type: string;
@@ -43,10 +47,26 @@ describe('page-hook', () => {
     };
 
     vi.spyOn(window, 'postMessage').mockImplementation(
-      (message: unknown, targetOriginOrOptions?: string | WindowPostMessageOptions) => {
+      (
+        message: unknown,
+        targetOriginOrOptions?: string | WindowPostMessageOptions,
+        transfer?: Transferable[],
+      ) => {
         const origin =
           typeof targetOriginOrOptions === 'string' ? targetOriginOrOptions : '*';
-        postedMessages.push({ data: message, targetOrigin: origin });
+        const resolvedTransfer =
+          Array.isArray(transfer)
+            ? transfer
+            : typeof targetOriginOrOptions === 'object' &&
+                targetOriginOrOptions !== null &&
+                Array.isArray(targetOriginOrOptions.transfer)
+              ? targetOriginOrOptions.transfer
+              : undefined;
+        postedMessages.push({
+          data: message,
+          targetOrigin: origin,
+          transfer: resolvedTransfer,
+        });
       },
     );
   });
@@ -77,6 +97,17 @@ describe('page-hook', () => {
     } else {
       Reflect.set(globalThis, 'PerformanceObserver', origPerformanceObserver);
     }
+    if (origMediaSource === undefined) {
+      Reflect.deleteProperty(globalThis, 'MediaSource');
+    } else {
+      Reflect.set(globalThis, 'MediaSource', origMediaSource);
+    }
+    if (origSourceBuffer === undefined) {
+      Reflect.deleteProperty(globalThis, 'SourceBuffer');
+    } else {
+      Reflect.set(globalThis, 'SourceBuffer', origSourceBuffer);
+    }
+    HTMLMediaElement.prototype.setMediaKeys = origSetMediaKeys;
 
     Reflect.deleteProperty(window, '__subpulsePageHookInstalled');
     Reflect.deleteProperty(window, 'ytInitialPlayerResponse');
@@ -694,5 +725,305 @@ describe('page-hook', () => {
     dispatchReplayRequest();
     await new Promise((r) => setTimeout(r, 15));
     expect(fetchedUrls.length).toBe(fetchCountBeforeReplay);
+  });
+
+  it('passively captures non-DRM MSE audio segments only when VOD tap is enabled and fails closed on DRM pssh boxes', async () => {
+    class MockSourceBuffer extends EventTarget {
+      private rangeEnd = 0;
+      get buffered(): TimeRanges {
+        const endVal = this.rangeEnd;
+        return {
+          length: endVal > 0 ? 1 : 0,
+          start: () => 0,
+          end: () => endVal,
+        };
+      }
+      appendBuffer(_data: BufferSource): void {
+        this.rangeEnd += 5;
+        this.dispatchEvent(new Event('updateend'));
+      }
+    }
+    class MockMediaSource {
+      addSourceBuffer(_mime: string): SourceBuffer {
+        return new MockSourceBuffer() as unknown as SourceBuffer;
+      }
+    }
+    Reflect.set(globalThis, 'SourceBuffer', MockSourceBuffer);
+    Reflect.set(globalThis, 'MediaSource', MockMediaSource);
+
+    await installPageHook();
+
+    const ms = new MockMediaSource();
+    const videoSb = ms.addSourceBuffer('video/webm; codecs="vp9"');
+    const audioSb = ms.addSourceBuffer('audio/webm; codecs="opus"');
+
+    // WebM EBML init header captured passively BEFORE tap is enabled
+    const webmInit = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0xf7, 0x81]);
+    audioSb.appendBuffer(webmInit);
+    videoSb.appendBuffer(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]));
+
+    // Media chunk while tap is OFF must NOT emit
+    audioSb.appendBuffer(new Uint8Array([0x1f, 0x43, 0xb6, 0x75, 1, 2, 3, 4, 5, 6, 7, 8]));
+    expect(getSubpulseMessages()).toHaveLength(0);
+
+    // Enable VOD audio tap -> subsequent non-DRM audio media chunk (even with 0x6D 0x80 inside Opus payload)
+    // must NOT falsely trigger DRM and must emit VOD_MSE_AUDIO_SEGMENT
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: { source: 'subpulse-content', type: 'SET_VOD_AUDIO_TAP', enabled: true },
+      }),
+    );
+    audioSb.appendBuffer(new Uint8Array([0x1f, 0x43, 0xb6, 0x75, 0x6d, 0x80, 7, 6, 5, 4, 3, 2]));
+
+    const segMsg = getSubpulseMessages().find((m) => m.type === 'VOD_MSE_AUDIO_SEGMENT');
+    expect(segMsg).toBeDefined();
+    expect(segMsg?.mimeType).toBe('audio/webm; codecs="opus"');
+    expect(segMsg?.initBuffer).toBeInstanceOf(ArrayBuffer);
+    expect(segMsg?.segmentBuffer).toBeInstanceOf(ArrayBuffer);
+    expect(getSubpulseMessages().some((m) => m.type === 'VOD_LOOKAHEAD_BLOCKED')).toBe(false);
+
+    // DRM pssh box on MP4 audio buffer triggers VOD_LOOKAHEAD_BLOCKED immediately
+    const mp4Sb = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+    const drmInit = new TextEncoder().encode('0000ftypisom0000psshENCRYPTED');
+    mp4Sb.appendBuffer(drmInit);
+    expect(
+      getSubpulseMessages().some(
+        (m) => m.type === 'VOD_LOOKAHEAD_BLOCKED' && m.reason === 'DRM',
+      ),
+    ).toBe(true);
+  });
+
+  it('classifies HLS manifests (master, VOD, live, encrypted, subtitle, octet-stream), resolves relative XHR URLs, and replays early manifests on SET_VOD_AUDIO_TAP(true)', async () => {
+    const masterPlaylist = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000\n720p.m3u8\n';
+    const vodPlaylist = '#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nseg0.ts\n#EXT-X-ENDLIST\n';
+    const livePlaylist = '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nchunk10.ts\n';
+    const encryptedPlaylist =
+      '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="https://cdn.example/key"\n#EXTINF:6,\nseg0.ts\n#EXT-X-ENDLIST\n';
+    const subPlaylist = '#EXTM3U\n#EXTINF:6,\nseg0.vtt\n#EXT-X-ENDLIST\n';
+
+    window.fetch = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('master.m3u8')) {
+        return new Response(masterPlaylist, {
+          status: 200,
+          headers: { 'content-type': 'application/octet-stream' },
+        });
+      }
+      if (url.includes('vod.m3u8')) {
+        return new Response(vodPlaylist, {
+          status: 200,
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        });
+      }
+      if (url.includes('live.m3u8')) {
+        return new Response(livePlaylist, {
+          status: 200,
+          headers: { 'content-type': 'application/x-mpegurl' },
+        });
+      }
+      if (url.includes('enc.m3u8')) {
+        return new Response(encryptedPlaylist, {
+          status: 200,
+          headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+        });
+      }
+      return new Response(subPlaylist, {
+        status: 200,
+        headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+      });
+    });
+
+    XMLHttpRequest.prototype.open = function mockOpen(): void {};
+    XMLHttpRequest.prototype.send = function mockSend(): void {
+      Object.defineProperty(this, 'status', { value: 200, configurable: true });
+      Object.defineProperty(this, 'responseType', { value: '', configurable: true });
+      Object.defineProperty(this, 'responseText', { value: vodPlaylist, configurable: true });
+      Object.defineProperty(this, 'responseURL', { value: '', configurable: true });
+      this.getResponseHeader = (name: string) =>
+        name.toLowerCase() === 'content-type' ? 'application/octet-stream' : null;
+      this.dispatchEvent(new Event('load'));
+    };
+
+    await installPageHook();
+
+    // Fetch early BEFORE SET_VOD_AUDIO_TAP(true) (simulates document_start)
+    await window.fetch('https://cdn.example/hls/master.m3u8');
+    await window.fetch('https://cdn.example/hls/vod.m3u8');
+    await window.fetch('https://cdn.example/hls/live.m3u8');
+    await window.fetch('https://cdn.example/hls/enc.m3u8');
+    await window.fetch('https://cdn.example/hls/subs.m3u8');
+
+    // Relative XHR URL with octet-stream .m3u8
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', '/relative/stream.m3u8?sig=1');
+    xhr.send();
+
+    await vi.waitFor(() => {
+      expect(getSubpulseMessages().filter((m) => m.type === 'SUBTITLE_PAYLOAD')).toHaveLength(6);
+    });
+
+    // Enable VOD tap -> hlsReplayBuffer replays all captured manifests
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: { source: 'subpulse-content', type: 'SET_VOD_AUDIO_TAP', enabled: true },
+      }),
+    );
+
+    const manifests = getSubpulseMessages()
+      .filter((m) => m.type === 'VOD_HLS_MANIFEST')
+      .map((m) => m.manifest as Record<string, unknown>);
+    expect(manifests).toHaveLength(6);
+
+    const byUrl = new Map(manifests.map((m) => [String(m.url), m]));
+    expect(byUrl.get('https://cdn.example/hls/master.m3u8')).toMatchObject({
+      isMaster: true,
+      hasEncryptionKey: false,
+      isSubtitlePlaylist: false,
+    });
+    expect(byUrl.get('https://cdn.example/hls/vod.m3u8')).toMatchObject({
+      isMaster: false,
+      hasEndList: true,
+      hasEncryptionKey: false,
+      isSubtitlePlaylist: false,
+    });
+    expect(byUrl.get('https://cdn.example/hls/live.m3u8')).toMatchObject({
+      isMaster: false,
+      hasEndList: false,
+      hasEncryptionKey: false,
+    });
+    expect(byUrl.get('https://cdn.example/hls/enc.m3u8')).toMatchObject({
+      hasEncryptionKey: true,
+    });
+    expect(byUrl.get('https://cdn.example/hls/subs.m3u8')).toMatchObject({
+      isSubtitlePlaylist: true,
+    });
+    const resolvedXhrUrl = new URL('/relative/stream.m3u8?sig=1', window.location.href).href;
+    expect(byUrl.get(resolvedXhrUrl)).toMatchObject({
+      isMaster: false,
+      hasEndList: true,
+    });
+  });
+
+  it('splits combined MSE init+media chunks at MP4 moof and WebM Cluster boundaries and transfers distinct ArrayBuffers', async () => {
+    class MockSourceBuffer extends EventTarget {
+      private rangeEnd = 0;
+      get buffered(): TimeRanges {
+        const endVal = this.rangeEnd;
+        return {
+          length: endVal > 0 ? 1 : 0,
+          start: () => 0,
+          end: () => endVal,
+        };
+      }
+      appendBuffer(_data: BufferSource): void {
+        this.rangeEnd += 6;
+        this.dispatchEvent(new Event('updateend'));
+      }
+    }
+    class MockMediaSource {
+      addSourceBuffer(_mime: string): SourceBuffer {
+        return new MockSourceBuffer() as unknown as SourceBuffer;
+      }
+    }
+    Reflect.set(globalThis, 'SourceBuffer', MockSourceBuffer);
+    Reflect.set(globalThis, 'MediaSource', MockMediaSource);
+
+    await installPageHook();
+
+    const makeBox = (type: string, payloadLen: number): Uint8Array<ArrayBuffer> => {
+      const size = 8 + payloadLen;
+      const box = new Uint8Array(new ArrayBuffer(size));
+      const view = new DataView(box.buffer);
+      view.setUint32(0, size);
+      for (let i = 0; i < 4; i += 1) {
+        box[4 + i] = type.charCodeAt(i);
+      }
+      return box;
+    };
+
+    const concat = (...parts: Uint8Array[]): Uint8Array<ArrayBuffer> => {
+      const total = parts.reduce((acc, p) => acc + p.length, 0);
+      const out = new Uint8Array(new ArrayBuffer(total));
+      let off = 0;
+      for (const p of parts) {
+        out.set(p, off);
+        off += p.length;
+      }
+      return out;
+    };
+
+    const ms = new MockMediaSource();
+    // 1. Large combined MP4 init+media (> 256 KB) appended BEFORE tap is enabled still captures init cleanly
+    const mp4Sb = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+    const ftyp = makeBox('ftyp', 16);
+    const moov = makeBox('moov', 32);
+    const bigMoof = makeBox('moof', 300_000);
+    mp4Sb.appendBuffer(concat(ftyp, moov, bigMoof));
+
+    // Enable tap and append a normal media-only moof -> must use extracted ftyp+moov init
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: { source: 'subpulse-content', type: 'SET_VOD_AUDIO_TAP', enabled: true },
+      }),
+    );
+    const smallMoof = makeBox('moof', 64);
+    mp4Sb.appendBuffer(smallMoof);
+
+    const mp4Posted = postedMessages.find(
+      (rec) =>
+        typeof rec.data === 'object' &&
+        rec.data !== null &&
+        Reflect.get(rec.data, 'type') === 'VOD_MSE_AUDIO_SEGMENT' &&
+        Reflect.get(rec.data, 'mimeType') === 'audio/mp4; codecs="mp4a.40.2"',
+    );
+    expect(mp4Posted).toBeDefined();
+    const mp4InitBuf = Reflect.get(mp4Posted!.data as object, 'initBuffer') as ArrayBuffer;
+    const mp4SegBuf = Reflect.get(mp4Posted!.data as object, 'segmentBuffer') as ArrayBuffer;
+    expect(mp4InitBuf.byteLength).toBe(ftyp.length + moov.length);
+    expect(mp4SegBuf.byteLength).toBe(smallMoof.length);
+    expect(mp4InitBuf).not.toBe(mp4SegBuf);
+    expect(mp4Posted?.transfer).toEqual([mp4InitBuf, mp4SegBuf]);
+
+    // 2. Combined WebM EBML header + Cluster appended WHILE tap is enabled splits and emits immediately
+    const webmSb = ms.addSourceBuffer('audio/webm; codecs="opus"');
+    const ebmlHeader = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
+    const cluster = new Uint8Array([0x1f, 0x43, 0xb6, 0x75, 0x6d, 0x80, 0x11, 0x22, 0x33, 0x44]);
+    webmSb.appendBuffer(concat(ebmlHeader, cluster));
+
+    const webmPosted = postedMessages.find(
+      (rec) =>
+        typeof rec.data === 'object' &&
+        rec.data !== null &&
+        Reflect.get(rec.data, 'type') === 'VOD_MSE_AUDIO_SEGMENT' &&
+        Reflect.get(rec.data, 'mimeType') === 'audio/webm; codecs="opus"',
+    );
+    expect(webmPosted).toBeDefined();
+    const webmInitBuf = Reflect.get(webmPosted!.data as object, 'initBuffer') as ArrayBuffer;
+    const webmSegBuf = Reflect.get(webmPosted!.data as object, 'segmentBuffer') as ArrayBuffer;
+    expect(webmInitBuf.byteLength).toBe(ebmlHeader.length);
+    expect(webmSegBuf.byteLength).toBe(cluster.length);
+    expect(webmPosted?.transfer).toEqual([webmInitBuf, webmSegBuf]);
+
+    // 3. WebM init containing SeekHead -> SeekID (0x53 0xAB 0x84) pointing to Cluster (0x1F 0x43 0xB6 0x75)
+    // BEFORE Tracks (0x16 0x54 0xAE 0x6B) must NOT split inside SeekHead and MUST still detect ContentEncodings DRM
+    const webmSeekHeadSb = ms.addSourceBuffer('audio/webm; codecs="opus"');
+    const seekHeadInitWithDrm = new Uint8Array([
+      0x1a, 0x45, 0xdf, 0xa3, 0x9f, // EBML header
+      0x18, 0x53, 0x80, 0x67, 0x01, // Segment
+      0x11, 0x4d, 0x9b, 0x74, // SeekHead
+      0x53, 0xab, 0x84, 0x1f, 0x43, 0xb6, 0x75, // SeekID pointing to Cluster ID!
+      0x16, 0x54, 0xae, 0x6b, // Tracks element
+      0x6d, 0x80, // ContentEncodings DRM inside Tracks!
+      0x00, 0x01, 0x02,
+    ]);
+    webmSeekHeadSb.appendBuffer(seekHeadInitWithDrm);
+    expect(
+      getSubpulseMessages().some(
+        (m) => m.type === 'VOD_LOOKAHEAD_BLOCKED' && m.reason === 'DRM',
+      ),
+    ).toBe(true);
   });
 });

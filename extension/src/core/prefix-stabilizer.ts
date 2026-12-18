@@ -11,6 +11,19 @@ export interface PrefixStabilizer {
 }
 
 const NO_SPACE_SCRIPT_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u0e00-\u0e7f]/;
+const EDGE_PUNCT_RE = /^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu;
+
+function normalizeTokenForAgreement(token: string): string {
+  const stripped = token.replace(EDGE_PUNCT_RE, '').toLowerCase();
+  return stripped.length > 0 ? stripped : token.toLowerCase();
+}
+
+function tokensAgree(a: string | undefined, b: string | undefined): boolean {
+  if (a === undefined || b === undefined) {
+    return false;
+  }
+  return a === b || normalizeTokenForAgreement(a) === normalizeTokenForAgreement(b);
+}
 
 function tokenizeUtterance(text: string): {
   readonly tokens: string[];
@@ -52,34 +65,50 @@ export function createPrefixStabilizer(): PrefixStabilizer {
           newlyStabilizedText: '',
         };
       }
-      if (confirmedTokens.length > 0 && joiner !== currentJoiner) {
+      if (joiner !== currentJoiner && (confirmedTokens.length > 0 || prevTokens.length > 0)) {
         const prevConfirmedStr = joinTokens(confirmedTokens, currentJoiner);
         confirmedTokens =
-          joiner === ' '
-            ? prevConfirmedStr.split(' ').filter(Boolean)
-            : Array.from(prevConfirmedStr);
+          confirmedTokens.length === 0
+            ? []
+            : joiner === ' '
+              ? prevConfirmedStr.split(' ').filter(Boolean)
+              : Array.from(prevConfirmedStr);
         prevTokens =
-          joiner === ' '
-            ? joinTokens(prevTokens, currentJoiner).split(' ').filter(Boolean)
-            : Array.from(joinTokens(prevTokens, currentJoiner));
+          prevTokens.length === 0
+            ? []
+            : joiner === ' '
+              ? joinTokens(prevTokens, currentJoiner).split(' ').filter(Boolean)
+              : Array.from(joinTokens(prevTokens, currentJoiner));
       }
       currentJoiner = joiner;
 
       let lcp = 0;
       const minLen = Math.min(prevTokens.length, tokens.length);
-      while (lcp < minLen && prevTokens[lcp] === tokens[lcp]) {
+      while (lcp < minLen && tokensAgree(prevTokens[lcp], tokens[lcp])) {
         lcp += 1;
       }
 
       let newlyStabilizedTokens: string[] = [];
+      const prefixMatchesConfirmed = confirmedTokens.every((tok, idx) =>
+        tokensAgree(tokens[idx], tok),
+      );
       if (lcp > confirmedTokens.length) {
-        const prefixMatchesConfirmed = confirmedTokens.every(
-          (tok, idx) => tokens[idx] === tok,
-        );
-        if (prefixMatchesConfirmed || confirmedTokens.length === 0) {
+        const stronglyAdvancedAfterRevision = lcp >= confirmedTokens.length + 2;
+        if (
+          prefixMatchesConfirmed ||
+          confirmedTokens.length === 0 ||
+          stronglyAdvancedAfterRevision
+        ) {
           newlyStabilizedTokens = tokens.slice(confirmedTokens.length, lcp);
           confirmedTokens = tokens.slice(0, lcp);
         }
+      } else if (
+        lcp === confirmedTokens.length &&
+        confirmedTokens.length > 0 &&
+        prefixMatchesConfirmed
+      ) {
+        // Refresh formatting/punctuation on already-confirmed prefix without losing stability
+        confirmedTokens = tokens.slice(0, lcp);
       }
 
       prevTokens = tokens;
@@ -95,9 +124,15 @@ export function createPrefixStabilizer(): PrefixStabilizer {
     commitFinal(text: string): StabilizedPrefixResult {
       const { tokens, joiner } = tokenizeUtterance(text);
       const effectiveJoiner = tokens.length > 0 ? joiner : currentJoiner;
-      const unemittedStart = Math.min(confirmedTokens.length, tokens.length);
-      const remainingMatchesPrefix = confirmedTokens.every(
-        (tok, idx) => tokens[idx] === tok,
+      const alignedConfirmed =
+        confirmedTokens.length > 0 && effectiveJoiner !== currentJoiner
+          ? effectiveJoiner === ' '
+            ? joinTokens(confirmedTokens, currentJoiner).split(' ').filter(Boolean)
+            : Array.from(joinTokens(confirmedTokens, currentJoiner))
+          : confirmedTokens;
+      const unemittedStart = Math.min(alignedConfirmed.length, tokens.length);
+      const remainingMatchesPrefix = alignedConfirmed.every((tok, idx) =>
+        tokensAgree(tokens[idx], tok),
       );
       const newlyStabilized = remainingMatchesPrefix
         ? joinTokens(tokens.slice(unemittedStart), effectiveJoiner)

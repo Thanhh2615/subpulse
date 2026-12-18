@@ -53,6 +53,8 @@ describe('createLocalCompanionAdapter', () => {
       token: 'local-tok-abc',
       sourceLang: 'en',
       targetLang: 'vi',
+      vadPauseMs: 220,
+      vadMaxSegmentMs: 1800,
       translationContext: {
         promptPreset: 'cinema',
         customSystemPrompt: 'Ngắn gọn.',
@@ -75,6 +77,8 @@ describe('createLocalCompanionAdapter', () => {
       type: 'config',
       sourceLang: 'en',
       targetLang: 'vi',
+      vadPauseMs: 220,
+      vadMaxSegmentMs: 1800,
     });
 
     // Two 20ms frames -> one 40ms binary frame (8 + 640*2 = 1288 bytes)
@@ -518,6 +522,61 @@ describe('createLocalCompanionAdapter', () => {
     expect(events.some((e) => e.kind === 'status' && e.telemetryMode === 'RECONNECTING')).toBe(
       false,
     );
+    adapter.close();
+  });
+
+  it('prevents out-of-order late finals from overwriting newer subtitles and reuses cached interim translation on matching final', async () => {
+    const fake = createFakeWs();
+    const events: ProviderEvent[] = [];
+    let callCount = 0;
+    let resolveSlow: (v: string[]) => void = () => {};
+    let resolveFast: (v: string[]) => void = () => {};
+    const slowPromise = new Promise<string[]>((res) => {
+      resolveSlow = res;
+    });
+    const fastPromise = new Promise<string[]>((res) => {
+      resolveFast = res;
+    });
+
+    const translateBatch = vi.fn(async (items: readonly string[]) => {
+      callCount += 1;
+      if (callCount === 1) return slowPromise;
+      if (callCount === 2) return fastPromise;
+      return items.map((t) => `VI:${t}`);
+    });
+
+    const adapter = createLocalCompanionAdapter({
+      host: '127.0.0.1',
+      port: 8765,
+      token: 'local-tok',
+      sourceLang: 'en',
+      targetLang: 'vi',
+      translator: { translateBatch },
+      wsFactory: () => {
+        queueMicrotask(() => fake.emitOpen());
+        return fake.ws;
+      },
+    });
+    await adapter.connect({ onEvent: (e) => events.push(e) });
+
+    fake.emitMessage({ kind: 'final', originalText: 'Old local line', translatedText: '' });
+    fake.emitMessage({ kind: 'final', originalText: 'Fresh local line', translatedText: '' });
+
+    resolveFast(['VI:Fresh local line']);
+    await vi.waitFor(() => {
+      expect(events.some((e) => e.kind === 'final')).toBe(true);
+    });
+    resolveSlow(['VI:Old local line']);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const finals = events.filter((e) => e.kind === 'final');
+    expect(finals).toHaveLength(1);
+    expect(finals[0]).toMatchObject({
+      originalText: 'Fresh local line',
+      translatedText: 'VI:Fresh local line',
+    });
+
     adapter.close();
   });
 });

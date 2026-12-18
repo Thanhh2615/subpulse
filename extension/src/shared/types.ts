@@ -87,6 +87,7 @@ export interface SubPulseSettings {
   readonly vadMaxSegmentMs: number;
   readonly lookaheadSeconds: number;
   readonly backpressureMax: number;
+  readonly experimentalVodLookahead: boolean;
   readonly muteTabAudio: boolean;
   readonly uiTheme: UiTheme;
   readonly localHost: string;
@@ -109,6 +110,66 @@ export interface SubtitleCue {
   readonly startSec: number;
   readonly endSec: number;
   readonly text: string;
+}
+
+export type VodDecodeErrorCode =
+  | 'DRM_BLOCKED'
+  | 'FETCH_BLOCKED'
+  | 'CODEC_UNSUPPORTED'
+  | 'LIVE_STREAM'
+  | 'TRANSCRIBE_FAILED'
+  | 'CANCELLED';
+
+export interface VodHlsManifestMeta {
+  readonly url: string;
+  readonly isMaster: boolean;
+  readonly hasEndList: boolean;
+  readonly hasEncryptionKey: boolean;
+  readonly isSubtitlePlaylist: boolean;
+}
+
+export type VodSourceDescriptor =
+  | {
+      readonly kind: 'direct-url';
+      readonly url: string;
+      readonly pageUrl?: string;
+    }
+  | {
+      readonly kind: 'hls';
+      readonly url: string;
+      readonly pageUrl?: string;
+    }
+  | {
+      readonly kind: 'mse-segment';
+      readonly mimeType: string;
+      readonly startSec: number;
+      readonly endSec: number;
+      readonly initBase64: string;
+      readonly segmentBase64: string;
+      readonly sliceOffsetSec?: number;
+    };
+
+export interface VodContentWindowRequest {
+  readonly jobId: string;
+  readonly windowStartSec: number;
+  readonly windowEndSec: number;
+  readonly sourceLang: string;
+  readonly source: VodSourceDescriptor;
+}
+
+export interface VodProcessWindowRequest extends VodContentWindowRequest {
+  readonly tabId: number;
+}
+
+export interface VodProcessWindowResponse {
+  readonly ok: boolean;
+  readonly cues?: readonly SubtitleCue[];
+  readonly provider?: string;
+  readonly effectiveStartSec?: number;
+  readonly effectiveEndSec?: number;
+  readonly nextSliceOffsetSec?: number;
+  readonly errorCode?: VodDecodeErrorCode;
+  readonly error?: string;
 }
 
 export interface HudSubtitlePayload {
@@ -155,6 +216,22 @@ export type RuntimeMessage =
       readonly sourceLang: string;
       readonly targetLang: string;
       readonly pageContext?: PageContextInfo | null;
+    }
+  | {
+      readonly type: 'VOD_PROCESS_WINDOW';
+      readonly request: VodContentWindowRequest;
+    }
+  | {
+      readonly type: 'VOD_CANCEL_TAB';
+    }
+  | {
+      readonly type: 'OFFSCREEN_VOD_PROCESS';
+      readonly request: VodProcessWindowRequest;
+      readonly settings: SubPulseSettings;
+    }
+  | {
+      readonly type: 'OFFSCREEN_VOD_CANCEL';
+      readonly tabId: number;
     }
   | {
       readonly type: 'HUD_SET_ACTIVE';
@@ -283,4 +360,5 @@ export interface SetHudVisibilityResponse {
 export interface ContentSettingsSnapshot {
   readonly settings: Omit<SubPulseSettings, 'keys'>;
   readonly configuredAudioKey: boolean;
+  readonly vodTranscribeReady?: boolean;
 }

@@ -40,4 +40,48 @@ describe('createBackpressureQueue', () => {
       errorCount: 1,
     });
   });
+
+  it('overlaps up to configured concurrency workers while still capping pending depth', async () => {
+    const started: number[] = [];
+    let release1!: () => void;
+    let release2!: () => void;
+    const p1 = new Promise<void>((res) => {
+      release1 = res;
+    });
+    const p2 = new Promise<void>((res) => {
+      release2 = res;
+    });
+
+    const queue = createBackpressureQueue<number>(
+      1,
+      async (item) => {
+        started.push(item);
+        if (item === 1) await p1;
+        if (item === 2) await p2;
+      },
+      2,
+    );
+
+    queue.enqueue(1); // active slot 1
+    queue.enqueue(2); // active slot 2 (overlaps without waiting for 1!)
+    queue.enqueue(3); // pending [3]
+    queue.enqueue(4); // drops 3 -> pending [4]
+
+    await Promise.resolve();
+    expect(started).toEqual([1, 2]);
+    expect(queue.stats().droppedCount).toBe(1);
+
+    release2();
+    release1();
+    await queue.drain();
+
+    expect(started).toEqual([1, 2, 4]);
+    expect(queue.stats()).toEqual({
+      pending: 0,
+      running: false,
+      processedCount: 3,
+      droppedCount: 1,
+      errorCount: 0,
+    });
+  });
 });

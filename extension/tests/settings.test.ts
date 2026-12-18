@@ -227,4 +227,26 @@ describe('sanitizeSettings', () => {
     expect(snapshot.settings.hideNativeCaptions).toBe(false);
     expect(JSON.stringify(snapshot)).not.toContain('secret-gm-key');
   });
+
+  it('defaults experimentalVodLookahead to false, coerces boolean values, and reports vodTranscribeReady without leaking keys', () => {
+    expect(DEFAULT_SETTINGS.experimentalVodLookahead).toBe(false);
+    expect(sanitizeSettings({}).experimentalVodLookahead).toBe(false);
+    expect(sanitizeSettings({ experimentalVodLookahead: true }).experimentalVodLookahead).toBe(true);
+    expect(sanitizeSettings({ experimentalVodLookahead: 'true' }).experimentalVodLookahead).toBe(true);
+    expect(sanitizeSettings({ experimentalVodLookahead: 'invalid' }).experimentalVodLookahead).toBe(false);
+
+    const noKeySnap = toContentSettingsSnapshot(
+      sanitizeSettings({ experimentalVodLookahead: true }),
+    );
+    expect(noKeySnap.vodTranscribeReady).toBe(false);
+
+    const dgSnap = toContentSettingsSnapshot(
+      sanitizeSettings({
+        experimentalVodLookahead: true,
+        keys: { deepgramApiKey: 'dg-secret-never-leak' },
+      }),
+    );
+    expect(dgSnap.vodTranscribeReady).toBe(true);
+    expect(JSON.stringify(dgSnap)).not.toContain('dg-secret-never-leak');
+  });
 });

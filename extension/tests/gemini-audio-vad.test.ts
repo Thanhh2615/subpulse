@@ -91,7 +91,7 @@ describe('createGeminiAudioVadAdapter', () => {
     expect(capturedBodies).toHaveLength(1);
     const req1 = capturedBodies[0];
     expect(req1?.url).toBe(
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=gm-audio-key',
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse&key=gm-audio-key',
     );
     const sys1 = JSON.stringify(req1?.body.systemInstruction);
     expect(sys1).toContain('Xưng hô đồng đội ngắn gọn.');
@@ -323,5 +323,81 @@ describe('createGeminiAudioVadAdapter', () => {
     await adapter.processVadSegment?.(makeSegment(500, 800));
 
     expect(events.some((e) => e.kind === 'final' && e.translatedText === 'Được rồi')).toBe(true);
+  });
+
+  it('streams progressive interim subtitles from SSE chunks and rejects out-of-order late segments', async () => {
+    const encoder = new TextEncoder();
+    const createSseResponse = (chunks: readonly string[]): Response =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const chunk of chunks) {
+              controller.enqueue(encoder.encode(chunk));
+            }
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      );
+
+    const events: ProviderEvent[] = [];
+    let releaseSlow!: (res: Response) => void;
+    const slowPromise = new Promise<Response>((res) => {
+      releaseSlow = res;
+    });
+    let callIdx = 0;
+
+    const fetchMock = vi.fn(async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return createSseResponse([
+          'data: {"candidates":[{"content":{"parts":[{"text":"{\\"original\\":\\"Move now\\",\\"translated\\":\\"Di "}]}}]}\n\n',
+          'data: {"candidates":[{"content":{"parts":[{"text":"chuyển ngay\\"}"}]}}]}\n\n',
+        ]);
+      }
+      if (callIdx === 2) {
+        return slowPromise;
+      }
+      return createSseResponse([
+        'data: {"candidates":[{"content":{"parts":[{"text":"{\\"original\\":\\"Fresh\\",\\"translated\\":\\"Mới nhất\\"}"}]}}]}\n\n',
+      ]);
+    });
+
+    const adapter = createGeminiAudioVadAdapter({
+      apiKey: 'gm-audio-key',
+      model: 'gemini-2.5-flash',
+      sourceLang: 'en',
+      targetLang: 'vi',
+      fetchImpl: fetchMock,
+    });
+    await adapter.connect({ onEvent: (e) => events.push(e) });
+
+    // 1) SSE chunks stream interim before final
+    await adapter.processVadSegment?.(makeSegment(1000));
+    expect(
+      events.some((e) => e.kind === 'interim' && e.translatedText === 'Di'),
+    ).toBe(true);
+    expect(
+      events.some((e) => e.kind === 'final' && e.translatedText === 'Di chuyển ngay'),
+    ).toBe(true);
+
+    // 2) Concurrent segments: #3 finishes before slow #2 -> #2 must NOT overwrite #3
+    const p2 = adapter.processVadSegment?.(makeSegment(2000));
+    const p3 = adapter.processVadSegment?.(makeSegment(3000));
+    await p3;
+    releaseSlow(
+      createSseResponse([
+        'data: {"candidates":[{"content":{"parts":[{"text":"{\\"original\\":\\"Old\\",\\"translated\\":\\"Cũ rồi\\"}"}]}}]}\n\n',
+      ]),
+    );
+    await p2;
+
+    const finals = events.filter(
+      (e): e is Extract<ProviderEvent, { readonly kind: 'interim' | 'final' }> =>
+        e.kind === 'final',
+    );
+    expect(finals[finals.length - 1]?.translatedText).toBe('Mới nhất');
+    expect(finals.some((f) => f.translatedText === 'Cũ rồi')).toBe(false);
+    adapter.close();
   });
 });

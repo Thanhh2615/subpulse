@@ -16,17 +16,21 @@ export interface BackpressureQueue<T> {
 export function createBackpressureQueue<T>(
   maxDepth: number,
   worker: (item: T) => Promise<void>,
+  concurrency = 1,
 ): BackpressureQueue<T> {
-  const bound = Math.max(1, Math.floor(maxDepth));
+  const safeDepth = Number.isFinite(maxDepth) ? maxDepth : 1;
+  const safeConcurrency = Number.isFinite(concurrency) ? concurrency : 1;
+  const bound = Math.max(1, Math.floor(safeDepth));
+  const concurrencyLimit = Math.max(1, Math.floor(safeConcurrency));
   const pending: T[] = [];
-  let running = false;
+  let activeCount = 0;
   let processedCount = 0;
   let droppedCount = 0;
   let errorCount = 0;
   let drainWaiters: Array<() => void> = [];
 
   function resolveDrainWaiters(): void {
-    if (!running && pending.length === 0 && drainWaiters.length > 0) {
+    if (activeCount === 0 && pending.length === 0 && drainWaiters.length > 0) {
       const waiters = drainWaiters;
       drainWaiters = [];
       for (const resolve of waiters) {
@@ -35,27 +39,28 @@ export function createBackpressureQueue<T>(
     }
   }
 
-  async function pump(): Promise<void> {
-    if (running) {
-      return;
-    }
-    running = true;
-    try {
-      while (pending.length > 0) {
-        const nextItem = pending.shift();
-        if (nextItem === undefined) {
-          continue;
-        }
-        try {
-          await worker(nextItem);
-          processedCount += 1;
-        } catch {
-          errorCount += 1;
-        }
+  function pump(): void {
+    while (activeCount < concurrencyLimit && pending.length > 0) {
+      const nextItem = pending.shift();
+      if (nextItem === undefined) {
+        continue;
       }
-    } finally {
-      running = false;
-      resolveDrainWaiters();
+      activeCount += 1;
+      void Promise.resolve()
+        .then(() => worker(nextItem))
+        .then(
+          () => {
+            processedCount += 1;
+          },
+          () => {
+            errorCount += 1;
+          },
+        )
+        .finally(() => {
+          activeCount -= 1;
+          pump();
+          resolveDrainWaiters();
+        });
     }
   }
 
@@ -66,11 +71,11 @@ export function createBackpressureQueue<T>(
         pending.shift();
         droppedCount += 1;
       }
-      void pump();
+      pump();
     },
 
     drain(): Promise<void> {
-      if (!running && pending.length === 0) {
+      if (activeCount === 0 && pending.length === 0) {
         return Promise.resolve();
       }
       return new Promise<void>((resolve) => {
@@ -87,7 +92,7 @@ export function createBackpressureQueue<T>(
     stats(): BackpressureStats {
       return {
         pending: pending.length,
-        running,
+        running: activeCount > 0,
         processedCount,
         droppedCount,
         errorCount,

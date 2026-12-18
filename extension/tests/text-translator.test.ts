@@ -1039,4 +1039,92 @@ describe('TextTranslator adapters', () => {
     expect(capturedUrls[0]).toBe('http://127.0.0.1:11434/v1/chat/completions');
     expect(JSON.stringify(capturedHeaders[0] ?? {})).not.toContain('gsk-secret-must-not-leak');
   });
+
+  it('streams progressive SSE translation deltas via translateStream for GeminiFlash and OpenAICompatible', async () => {
+    const encoder = new TextEncoder();
+    const createSseResponse = (chunks: readonly string[]): Response =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const chunk of chunks) {
+              controller.enqueue(encoder.encode(chunk));
+            }
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      );
+
+    let geminiUrl = '';
+    const geminiFetch = vi.fn(async (input: string | URL | Request) => {
+      geminiUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      return createSseResponse([
+        'data: {"candidates":[{"content":{"parts":[{"text":"Xin "}]}}]}\n\n',
+        'data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"internal"}]}}]}\n\n',
+        'data: {"candidates":[{"content":{"parts":[{"text":"chào bạn"}]}}]}\n\n',
+      ]);
+    });
+
+    const gemini = createGeminiFlashTranslator({
+      apiKey: 'gm-key',
+      model: 'gemini-2.5-flash',
+      fetchImpl: geminiFetch,
+    });
+    const geminiPartials: string[] = [];
+    const geminiResult = await gemini.translateStream?.(
+      'Hello friend',
+      { sourceLang: 'en', targetLang: 'vi', contextLines: [] },
+      (partial) => geminiPartials.push(partial),
+    );
+    expect(geminiUrl).toContain(':streamGenerateContent?alt=sse');
+    expect(geminiPartials).toEqual(['Xin', 'Xin chào bạn']);
+    expect(geminiResult).toBe('Xin chào bạn');
+
+    let oaiBody: Record<string, unknown> = {};
+    const oaiFetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      oaiBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return createSseResponse([
+        'data: {"choices":[{"delta":{"content":"Chào "}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"mọi người"}}]}\n\n',
+        'data: [DONE]\n\n',
+      ]);
+    });
+
+    const oai = createOpenAICompatibleTranslator({
+      baseUrl: 'https://api.groq.com/openai/v1',
+      apiKey: 'gsk-key',
+      model: 'llama-3.1-8b-instant',
+      fetchImpl: oaiFetch,
+    });
+    const oaiPartials: string[] = [];
+    const oaiResult = await oai.translateStream?.(
+      'Hello everyone',
+      { sourceLang: 'en', targetLang: 'vi', contextLines: [] },
+      (partial) => oaiPartials.push(partial),
+    );
+    expect(oaiBody.stream).toBe(true);
+    expect(oaiBody.response_format).toBeUndefined();
+    expect(oaiPartials).toEqual(['Chào', 'Chào mọi người']);
+    expect(oaiResult).toBe('Chào mọi người');
+
+    // Non-SSE multi-line unary JSON fallback via ReadableStream
+    const unaryFallbackFetch = vi.fn(async () =>
+      createSseResponse([
+        '{\n  "choices": [\n',
+        '    { "message": { "content": "Phản hồi dự phòng" } }\n  ]\n}\n',
+      ]),
+    );
+    const fallbackOai = createOpenAICompatibleTranslator({
+      baseUrl: 'https://api.groq.com/openai/v1',
+      apiKey: 'gsk-key',
+      model: 'llama-3.1-8b-instant',
+      fetchImpl: unaryFallbackFetch,
+    });
+    const fallbackOut = await fallbackOai.translateStream?.('Fallback test', {
+      sourceLang: 'en',
+      targetLang: 'vi',
+      contextLines: [],
+    });
+    expect(fallbackOut).toBe('Phản hồi dự phòng');
+  });
 });
