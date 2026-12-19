@@ -3,7 +3,7 @@
   <h1>SubPulse</h1>
   <p><strong>Tiện ích dịch phim &amp; video thời gian thực độ trễ siêu thấp với chế độ Cinema HUD trên mọi trang web.</strong></p>
   <p>
-    <a href="https://github.com/Thanhh2615/subpulse/releases/tag/v1.2.0"><img src="https://img.shields.io/badge/release-v1.2.0-111827?style=flat-square" alt="Release v1.2.0" /></a>
+    <a href="https://github.com/Thanhh2615/subpulse/releases/tag/v1.2.1"><img src="https://img.shields.io/badge/release-v1.2.1-111827?style=flat-square" alt="Release v1.2.1" /></a>
     <a href="https://github.com/Thanhh2615/subpulse/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Thanhh2615/subpulse/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
     <img src="https://img.shields.io/badge/Chrome-MV3-1d4ed8?style=flat-square" alt="Chrome MV3" />
     <img src="https://img.shields.io/badge/Python-Companion%203.10%2B-0f766e?style=flat-square" alt="Python Companion" />
@@ -81,7 +81,7 @@ flowchart LR
 ## Cài đặt nhanh
 
 ### Cách 1 — Tải bản đóng gói sẵn (Khuyên dùng)
-1. Tải `subpulse-extension-v1.2.0.zip` và đối chiếu `SHA256SUMS.txt` tại trang [GitHub Releases](https://github.com/Thanhh2615/subpulse/releases/tag/v1.2.0).
+1. Tải `subpulse-extension-v1.2.1.zip` và đối chiếu `SHA256SUMS.txt` tại trang [GitHub Releases](https://github.com/Thanhh2615/subpulse/releases/tag/v1.2.1).
 2. Giải nén tệp zip ra một thư mục (ví dụ `subpulse-extension/`).
 3. Mở `chrome://extensions` (Chrome) hoặc `edge://extensions` (Edge) và bật **Developer mode**.
 4. Chọn **Load unpacked** rồi trỏ vào thư mục vừa giải nén chứa tệp `manifest.json`.

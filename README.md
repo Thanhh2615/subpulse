@@ -3,7 +3,7 @@
   <h1>SubPulse</h1>
   <p><strong>Ultra-low-latency Cinema HUD video translator for soft subtitles and live browser tab audio across any website.</strong></p>
   <p>
-    <a href="https://github.com/Thanhh2615/subpulse/releases/tag/v1.2.0"><img src="https://img.shields.io/badge/release-v1.2.0-111827?style=flat-square" alt="Release v1.2.0" /></a>
+    <a href="https://github.com/Thanhh2615/subpulse/releases/tag/v1.2.1"><img src="https://img.shields.io/badge/release-v1.2.1-111827?style=flat-square" alt="Release v1.2.1" /></a>
     <a href="https://github.com/Thanhh2615/subpulse/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Thanhh2615/subpulse/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
     <img src="https://img.shields.io/badge/Chrome-MV3-1d4ed8?style=flat-square" alt="Chrome MV3" />
     <img src="https://img.shields.io/badge/Python-Companion%203.10%2B-0f766e?style=flat-square" alt="Python Companion" />
@@ -81,7 +81,7 @@ flowchart LR
 ## Quick Start
 
 ### Option A — Install Prebuilt Release (Fastest)
-1. Download `subpulse-extension-v1.2.0.zip` and verify `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Thanhh2615/subpulse/releases/tag/v1.2.0).
+1. Download `subpulse-extension-v1.2.1.zip` and verify `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Thanhh2615/subpulse/releases/tag/v1.2.1).
 2. Extract the zip archive into a folder (for example `subpulse-extension/`).
 3. Open `chrome://extensions` (Chrome) or `edge://extensions` (Edge) and enable **Developer mode**.
 4. Click **Load unpacked** and select the extracted folder containing `manifest.json`.

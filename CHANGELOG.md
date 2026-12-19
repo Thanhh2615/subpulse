@@ -2,6 +2,14 @@
 
 All notable changes to **SubPulse** are documented in this file.
 
+## [1.2.1] - 2026-12-19
+
+### Added
+- **Custom HUD Accent Color (`hudAccentColor`):** Options now expose a color picker plus HEX input under **Thông số hiển thị HUD**, mirrored live into the 16:9 Cinema HUD preview. The accent drives LIVE telemetry, translation status, and active HUD buttons. HEX values are normalized to `#rrggbb`, invalid input falls back safely, and the default stays `#2dd4bf`.
+
+### Changed
+- **Tokenized HUD Styling (`hud-styles.ts`, `options.css`):** Replaced hard-coded teal values with `--sp-accent*` / `--pv-accent*` CSS variables so custom accents apply consistently across the HUD and the Options preview.
+
 ## [1.2.0] - 2026-12-18
 
 ### Added
