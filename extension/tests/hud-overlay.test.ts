@@ -85,6 +85,11 @@ describe('createHudOverlay', () => {
     expect(box?.getAttribute('data-backdrop')).toBe('solid');
     expect((shadow?.querySelector('.sp-orig') as HTMLElement | null)?.style.display).toBe('none');
 
+    hud.updateSettings({ ...DEFAULT_SETTINGS, hudAccentColor: '#ff7a00' });
+    const spRoot = shadow?.querySelector('.sp-root') as HTMLElement | null;
+    expect(spRoot?.style.getPropertyValue('--sp-accent')).toBe('#ff7a00');
+    expect(spRoot?.style.getPropertyValue('--sp-accent-soft')).toBe('rgba(255, 122, 0, 0.13)');
+
     // Push 120 final lines -> transcript rail retains latest 100 items
     for (let i = 1; i <= 120; i += 1) {
       hud.renderSubtitle({

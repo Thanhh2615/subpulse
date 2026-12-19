@@ -14,6 +14,9 @@ export const HUD_SHADOW_STYLES = `
   --sp-opacity: 0.78;
   --sp-pos-x: 50%;
   --sp-pos-y: 84%;
+  --sp-accent: #2dd4bf;
+  --sp-accent-soft: rgba(20, 184, 166, 0.13);
+  --sp-accent-border: rgba(20, 184, 166, 0.32);
   position: fixed;
   inset: 12px;
   pointer-events: none;
@@ -160,18 +163,12 @@ export const HUD_SHADOW_STYLES = `
 .sp-telemetry {
   font-variant-numeric: tabular-nums;
   font-weight: 500;
-  color: #6ee7b7;
+  color: var(--sp-accent);
   padding: 2px 6px;
   border-radius: 4px;
-  background: rgba(52, 211, 153, 0.13);
-  border: 1px solid rgba(52, 211, 153, 0.28);
+  background: var(--sp-accent-soft);
+  border: 1px solid var(--sp-accent-border);
   white-space: nowrap;
-}
-
-.sp-telemetry[data-mode="SUB"] {
-  color: #2dd4bf;
-  background: rgba(20, 184, 166, 0.12);
-  border-color: rgba(20, 184, 166, 0.32);
 }
 
 .sp-telemetry[data-mode="IDLE"] {
@@ -208,9 +205,9 @@ export const HUD_SHADOW_STYLES = `
 }
 
 .sp-btn[data-active="true"] {
-  color: #2dd4bf;
-  background: rgba(20, 184, 166, 0.14);
-  border-color: rgba(20, 184, 166, 0.34);
+  color: var(--sp-accent);
+  background: var(--sp-accent-soft);
+  border-color: var(--sp-accent-border);
 }
 
 .sp-toast {

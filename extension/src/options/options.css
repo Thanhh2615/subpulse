@@ -1168,7 +1168,7 @@ body {
 }
 
 .pv-pill {
-  color: #6ee7b7;
+  color: var(--pv-accent, #2dd4bf);
   font-size: 11px;
 }
 
@@ -1180,9 +1180,9 @@ body {
 }
 
 .pv-chip[data-active='true'] {
-  color: #2dd4bf;
-  background: rgba(20, 184, 166, 0.16);
-  border-color: rgba(20, 184, 166, 0.36);
+  color: var(--pv-accent, #2dd4bf);
+  background: var(--pv-accent-soft, rgba(20, 184, 166, 0.16));
+  border-color: var(--pv-accent-border, rgba(20, 184, 166, 0.36));
 }
 
 .row-slider-unit {
@@ -1202,6 +1202,47 @@ body {
 .row-slider-unit .input {
   width: 72px;
   text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.row-color-unit {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.color-input {
+  width: 44px;
+  height: 32px;
+  padding: 2px;
+  border: 1px solid var(--border-2);
+  border-radius: var(--r-md);
+  background: var(--input-bg);
+  cursor: pointer;
+  transition: border-color 120ms var(--ease);
+}
+
+.color-input:hover {
+  border-color: var(--border-strong);
+}
+
+.color-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.color-input::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+
+.color-input::-webkit-color-swatch {
+  border: none;
+  border-radius: 5px;
+}
+
+.row-color-unit .input {
+  width: 96px;
   font-variant-numeric: tabular-nums;
 }
 

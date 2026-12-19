@@ -54,6 +54,18 @@ describe('sanitizeSettings', () => {
     expect(result.hudBackdrop).toBe('cinema');
   });
 
+  it('normalizes HUD accent color to lowercase hex and falls back on invalid values', () => {
+    expect(sanitizeSettings({ hudAccentColor: '#FF7A00' }).hudAccentColor).toBe('#ff7a00');
+    expect(sanitizeSettings({ hudAccentColor: '00AAFF' }).hudAccentColor).toBe('#00aaff');
+    expect(sanitizeSettings({ hudAccentColor: 'red' }).hudAccentColor).toBe(
+      DEFAULT_SETTINGS.hudAccentColor,
+    );
+    expect(sanitizeSettings({ hudAccentColor: '#12' }).hudAccentColor).toBe(
+      DEFAULT_SETTINGS.hudAccentColor,
+    );
+    expect(DEFAULT_SETTINGS.hudAccentColor).toBe('#2dd4bf');
+  });
+
   it('strips unexpected keys and coerces non-loopback localHost safely to 127.0.0.1', () => {
     const result = sanitizeSettings({
       localHost: '192.168.1.50',

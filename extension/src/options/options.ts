@@ -16,6 +16,7 @@ import {
   areSettingsEqual,
   isRecord,
   loadSettings,
+  normalizeHexColor,
   sanitizeSettings,
   saveSettings,
 } from '../shared/settings';
@@ -164,6 +165,8 @@ function populateForm(settings: SubPulseSettings, cache: ModelCacheMap): void {
   setInputValue('lookahead-sec', settings.lookaheadSeconds);
   setInputValue('backpressure-max', settings.backpressureMax);
   setInputValue('hud-font-px', settings.fontSizePx);
+  setInputValue('hud-accent', settings.hudAccentColor);
+  setInputValue('hud-accent-hex', settings.hudAccentColor);
   setInputValue('hud-opacity', settings.hudOpacity);
   setInputValue('hud-fade-ms', settings.hudAutoFadeMs);
   setInputValue('hud-pos-x', settings.hudPosXPercent);
@@ -424,6 +427,10 @@ function mergeOptionsDraft(
     contextWindowSize:
       elById('context-window-size', HTMLInputElement)?.value ?? base.contextWindowSize,
     hudBackdrop: elById('hud-backdrop', HTMLSelectElement)?.value ?? base.hudBackdrop,
+    hudAccentColor: normalizeHexColor(
+      elById('hud-accent', HTMLInputElement)?.value,
+      base.hudAccentColor,
+    ),
     bilingual: elById('hud-bilingual', HTMLInputElement)?.checked ?? base.bilingual,
     hideNativeCaptions:
       elById('hud-hide-native-cc', HTMLInputElement)?.checked ??
@@ -731,8 +738,35 @@ async function init(): Promise<void> {
     syncDirtyState();
   });
 
+  const accentPicker = elById('hud-accent', HTMLInputElement);
+  const accentHex = elById('hud-accent-hex', HTMLInputElement);
+  accentPicker?.addEventListener('input', () => {
+    if (accentHex) {
+      accentHex.value = accentPicker.value;
+    }
+  });
+  accentHex?.addEventListener('input', () => {
+    const normalized = normalizeHexColor(accentHex.value, '');
+    if (normalized && accentPicker) {
+      accentPicker.value = normalized;
+    }
+  });
+  accentHex?.addEventListener('change', () => {
+    const normalized = normalizeHexColor(accentHex.value, '');
+    if (normalized) {
+      accentHex.value = normalized;
+      if (accentPicker) {
+        accentPicker.value = normalized;
+      }
+    } else if (accentPicker) {
+      accentHex.value = accentPicker.value;
+    }
+  });
+
   for (const hudControlId of [
     'hud-backdrop',
+    'hud-accent',
+    'hud-accent-hex',
     'hud-font-px',
     'hud-opacity',
     'hud-pos-x',
@@ -1247,7 +1281,7 @@ async function init(): Promise<void> {
   const manifestVersion =
     typeof chrome !== 'undefined' && typeof chrome.runtime?.getManifest === 'function'
       ? chrome.runtime.getManifest().version
-      : '1.2.0';
+      : '1.2.1';
   if (updateCurrentVersionEl) {
     updateCurrentVersionEl.textContent = `v${manifestVersion}`;
   }

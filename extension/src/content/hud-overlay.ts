@@ -3,6 +3,7 @@ import {
   formatHudDisplayWindow,
   formatHudOriginalWindow,
 } from '../core/hud-text-window';
+import { hexToRgba } from '../shared/settings';
 import type {
   HudBackdrop,
   HudSubtitlePayload,
@@ -248,6 +249,9 @@ export function createHudOverlay(config: HudOverlayConfig): HudOverlay {
   function applySettingsToDom(): void {
     root.style.setProperty('--sp-font', `${settings.fontSizePx}px`);
     root.style.setProperty('--sp-opacity', String(settings.hudOpacity));
+    root.style.setProperty('--sp-accent', settings.hudAccentColor);
+    root.style.setProperty('--sp-accent-soft', hexToRgba(settings.hudAccentColor, 0.13));
+    root.style.setProperty('--sp-accent-border', hexToRgba(settings.hudAccentColor, 0.32));
     if (!dragging) {
       syncStagePosition(settings.hudPosXPercent, settings.hudPosYPercent);
     }

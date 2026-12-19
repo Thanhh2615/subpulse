@@ -17,6 +17,7 @@ import type {
 } from './types';
 
 export const SETTINGS_STORAGE_KEY = 'subpulse_settings_v1';
+export const DEFAULT_HUD_ACCENT_COLOR = '#2dd4bf';
 
 const VALID_MODES: readonly TranslationMode[] = ['auto', 'subtitles', 'audio'];
 const VALID_AUDIO_PROVIDERS: readonly AudioProviderId[] = [
@@ -71,6 +72,7 @@ export const DEFAULT_SETTINGS: SubPulseSettings = {
   hudVisible: true,
   hudLocked: false,
   hudBackdrop: 'glass',
+  hudAccentColor: DEFAULT_HUD_ACCENT_COLOR,
   fontSizePx: 22,
   hudOpacity: 0.78,
   hudAutoFadeMs: 2500,
@@ -101,6 +103,30 @@ export const DEFAULT_SETTINGS: SubPulseSettings = {
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+const HEX_COLOR_PATTERN = /^#?([0-9a-f]{6})$/i;
+
+/** Normalize a 6-digit HEX color (with or without '#') to canonical lowercase '#rrggbb'. */
+export function normalizeHexColor(value: unknown, fallback: string): string {
+  if (typeof value !== 'string') {
+    return fallback;
+  }
+  const digits = HEX_COLOR_PATTERN.exec(value.trim())?.[1];
+  return digits ? `#${digits.toLowerCase()}` : fallback;
+}
+
+/** Convert a HEX color to an rgba() string with the given alpha. */
+export function hexToRgba(hex: string, alpha: number): string {
+  const digits = HEX_COLOR_PATTERN.exec(hex)?.[1];
+  if (!digits) {
+    return `rgba(45, 212, 191, ${alpha})`;
+  }
+  const rgb = Number.parseInt(digits, 16);
+  const red = (rgb >> 16) & 255;
+  const green = (rgb >> 8) & 255;
+  const blue = rgb & 255;
+  return `rgba(${red}, ${green}, ${blue}, ${alpha})`;
 }
 
 function pickUnion<T extends string>(
@@ -243,6 +269,7 @@ export function sanitizeSettings(raw: unknown): SubPulseSettings {
     hudVisible: coerceBoolean(raw.hudVisible, DEFAULT_SETTINGS.hudVisible),
     hudLocked: coerceBoolean(raw.hudLocked, DEFAULT_SETTINGS.hudLocked),
     hudBackdrop: pickUnion(raw.hudBackdrop, VALID_BACKDROPS, DEFAULT_SETTINGS.hudBackdrop),
+    hudAccentColor: normalizeHexColor(raw.hudAccentColor, DEFAULT_SETTINGS.hudAccentColor),
     fontSizePx: coerceNumber(raw.fontSizePx, DEFAULT_SETTINGS.fontSizePx, 14, 42, true),
     hudOpacity: coerceNumber(raw.hudOpacity, DEFAULT_SETTINGS.hudOpacity, 0.2, 1.0),
     hudAutoFadeMs: coerceNumber(
@@ -385,6 +412,7 @@ export function areSettingsEqual(a: SubPulseSettings, b: SubPulseSettings): bool
     a.hudVisible === b.hudVisible &&
     a.hudLocked === b.hudLocked &&
     a.hudBackdrop === b.hudBackdrop &&
+    a.hudAccentColor === b.hudAccentColor &&
     a.fontSizePx === b.fontSizePx &&
     a.hudOpacity === b.hudOpacity &&
     a.hudAutoFadeMs === b.hudAutoFadeMs &&

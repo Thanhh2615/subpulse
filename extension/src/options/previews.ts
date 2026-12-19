@@ -3,7 +3,13 @@ import {
   buildTextTranslationPrompt,
   parseGlossaryEntries,
 } from '../core/prompt-builder';
-import { coerceMultilineText, coerceNumber } from '../shared/settings';
+import {
+  DEFAULT_HUD_ACCENT_COLOR,
+  coerceMultilineText,
+  coerceNumber,
+  hexToRgba,
+  normalizeHexColor,
+} from '../shared/settings';
 import type { PromptPresetId } from '../shared/types';
 
 /** Lookup an element by ID while verifying its concrete DOM constructor. */
@@ -161,7 +167,7 @@ export function triggerHudPreviewFadeDemo(): void {
   }, fadeMs);
 }
 
-/** Update the 16:9 Cinema HUD visual preview stage in Options across all 8 parameters. */
+/** Update the 16:9 Cinema HUD visual preview stage in Options across all HUD parameters. */
 export function updateHudPreview(options?: { readonly restartFadeDemo?: boolean }): void {
   const stage = elById('hud-preview-stage', HTMLDivElement);
   const band = elById('preview-sub-band', HTMLDivElement);
@@ -181,6 +187,10 @@ export function updateHudPreview(options?: { readonly restartFadeDemo?: boolean 
   const posY = coerceNumber(elById('hud-pos-y', HTMLInputElement)?.value, 84, 0, 100, false);
   const fadeMs = coerceNumber(elById('hud-fade-ms', HTMLInputElement)?.value, 2500, 800, 8000, true);
   const backdrop = elById('hud-backdrop', HTMLSelectElement)?.value || 'glass';
+  const accent = normalizeHexColor(
+    elById('hud-accent', HTMLInputElement)?.value,
+    DEFAULT_HUD_ACCENT_COLOR,
+  );
   const bilingual = elById('hud-bilingual', HTMLInputElement)?.checked ?? true;
   const hideNative = elById('hud-hide-native-cc', HTMLInputElement)?.checked ?? true;
 
@@ -199,6 +209,9 @@ export function updateHudPreview(options?: { readonly restartFadeDemo?: boolean 
     stage.style.setProperty('--pv-anchor-x', `${posX}%`);
     stage.style.setProperty('--pv-pos-y', `${posY}%`);
     stage.style.setProperty('--pv-anchor-y', `${posY}%`);
+    stage.style.setProperty('--pv-accent', accent);
+    stage.style.setProperty('--pv-accent-soft', hexToRgba(accent, 0.16));
+    stage.style.setProperty('--pv-accent-border', hexToRgba(accent, 0.36));
   }
   if (band) {
     band.setAttribute('data-backdrop', backdrop);

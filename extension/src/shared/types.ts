@@ -78,6 +78,7 @@ export interface SubPulseSettings {
   readonly hudVisible: boolean;
   readonly hudLocked: boolean;
   readonly hudBackdrop: HudBackdrop;
+  readonly hudAccentColor: string;
   readonly fontSizePx: number;
   readonly hudOpacity: number;
   readonly hudAutoFadeMs: number;

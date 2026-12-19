@@ -482,7 +482,7 @@ describe('Popup & Options UI behavior regressions', () => {
     expect(errorBanner?.textContent).toContain('không hỗ trợ');
   });
 
-  it('reflects all 8 HUD display parameters live in the Options 16:9 preview (backdrop, monotonic font, opacity, X/Y + sliders, auto-fade demo, bilingual chip, hide native CC)', async () => {
+  it('reflects HUD display parameters live in the Options 16:9 preview (backdrop, monotonic font, opacity, X/Y + sliders, auto-fade demo, bilingual chip, hide native CC)', async () => {
     vi.useFakeTimers();
     try {
       mountBodyFromHtml(optionsHtmlRaw);
@@ -597,6 +597,24 @@ describe('Popup & Options UI behavior regressions', () => {
       hideCcCheck.checked = true;
       hideCcCheck.dispatchEvent(new Event('change', { bubbles: true }));
       expect(nativeCc?.getAttribute('data-hidden')).toBe('true');
+
+      // 9. Accent color picker drives preview vars and mirrors into hex text
+      const accentPicker = document.getElementById('hud-accent') as HTMLInputElement | null;
+      const accentHex = document.getElementById('hud-accent-hex') as HTMLInputElement | null;
+      expect(accentPicker).not.toBeNull();
+      expect(accentHex).not.toBeNull();
+      accentPicker!.value = '#ff7a00';
+      accentPicker!.dispatchEvent(new Event('input', { bubbles: true }));
+      expect(accentHex?.value).toBe('#ff7a00');
+      expect(stage?.style.getPropertyValue('--pv-accent')).toBe('#ff7a00');
+      expect(stage?.style.getPropertyValue('--pv-accent-soft')).toBe('rgba(255, 122, 0, 0.16)');
+      accentHex!.value = '00aaff';
+      accentHex!.dispatchEvent(new Event('input', { bubbles: true }));
+      expect(accentPicker!.value).toBe('#00aaff');
+      expect(stage?.style.getPropertyValue('--pv-accent')).toBe('#00aaff');
+      accentHex!.value = 'nope';
+      accentHex!.dispatchEvent(new Event('change', { bubbles: true }));
+      expect(accentHex!.value).toBe('#00aaff');
     } finally {
       vi.useRealTimers();
     }

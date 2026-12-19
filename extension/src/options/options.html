@@ -15,7 +15,7 @@
             <img src="icons/icon-32.png" alt="SubPulse" class="brand-mark" width="24" height="24" />
             <span class="navlabel">SubPulse</span>
           </div>
-          <span class="appversion mono">1.2.0</span>
+          <span class="appversion mono">1.2.1</span>
           <button
             id="rail-toggle"
             type="button"
@@ -629,7 +629,7 @@
                 <div class="section-head">
                   <div>
                     <h2>Thông số hiển thị HUD</h2>
-                    <p class="section-note">Phản ánh trực tiếp cả 8 thông số sang khung xem trước bên cạnh</p>
+                    <p class="section-note">Phản ánh trực tiếp các thông số sang khung xem trước bên cạnh</p>
                   </div>
                 </div>
 
@@ -644,6 +644,17 @@
                       <option value="cinema">Chữ rạp (Shadow Only)</option>
                       <option value="solid">Nền đậm (Solid Matte)</option>
                     </select>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <div class="row-info">
+                    <label class="row-label" for="hud-accent">Màu nhấn HUD</label>
+                    <p class="row-desc">Màu cho nhãn LIVE, trạng thái dịch và nút đang bật trên thanh HUD</p>
+                  </div>
+                  <div class="row-control row-color-unit">
+                    <input id="hud-accent" class="color-input" type="color" aria-label="Chọn màu nhấn HUD" />
+                    <input id="hud-accent-hex" class="input mono" type="text" maxlength="7" spellcheck="false" autocomplete="off" aria-label="Mã màu HEX" />
                   </div>
                 </div>
 
@@ -1123,7 +1134,7 @@
                   <div class="update-version-grid">
                     <div class="update-version-card panel-subtle">
                       <span class="cred-label">Phiên bản đang cài</span>
-                      <strong id="update-current-version" class="update-version-val mono">v1.2.0</strong>
+                      <strong id="update-current-version" class="update-version-val mono">v1.2.1</strong>
                     </div>
                     <div class="update-version-card panel-subtle">
                       <span class="cred-label">Phiên bản mới nhất</span>
