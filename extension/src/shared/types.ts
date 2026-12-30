@@ -158,6 +158,7 @@ export interface VodContentWindowRequest {
   readonly windowEndSec: number;
   readonly sourceLang: string;
   readonly source: VodSourceDescriptor;
+  readonly epoch?: number;
 }
 
 export interface VodProcessWindowRequest extends VodContentWindowRequest {
@@ -216,6 +217,7 @@ export type RuntimeMessage =
     }
   | {
       readonly type: 'TRANSLATE_BATCH';
+      readonly requestId?: string;
       readonly items: readonly string[];
       readonly contextLines: readonly string[];
       readonly contextPairs?: readonly BilingualContextPair[];
@@ -224,11 +226,16 @@ export type RuntimeMessage =
       readonly pageContext?: PageContextInfo | null;
     }
   | {
+      readonly type: 'TRANSLATE_CANCEL';
+      readonly requestId: string;
+    }
+  | {
       readonly type: 'VOD_PROCESS_WINDOW';
       readonly request: VodContentWindowRequest;
     }
   | {
       readonly type: 'VOD_CANCEL_TAB';
+      readonly beforeEpoch?: number;
     }
   | {
       readonly type: 'OFFSCREEN_VOD_PROCESS';
@@ -238,6 +245,8 @@ export type RuntimeMessage =
   | {
       readonly type: 'OFFSCREEN_VOD_CANCEL';
       readonly tabId: number;
+      readonly frameId?: number;
+      readonly beforeEpoch?: number;
     }
   | {
       readonly type: 'HUD_SET_ACTIVE';

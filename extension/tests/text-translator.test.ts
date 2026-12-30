@@ -814,17 +814,44 @@ describe('TextTranslator adapters', () => {
     });
     expect(sentBodies[3]?.reasoning_effort).toBe('none');
 
-    // Non-reasoning model omits reasoning_effort and does not retry on HTTP 400
-    const nonReasoningFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+    // Arbitrary non-regex model (e.g. openrouter/free) also sends reasoning_effort='none' by default on stream
+    clearThinkingCompatCache();
+    const openRouterBodies: Array<Record<string, unknown>> = [];
+    const openRouterFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      openRouterBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"Chào buổi sáng"}}]}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    });
+    const openRouter = createOpenAICompatibleTranslator({
+      baseUrl: 'http://proxy.local/v1',
+      apiKey: 'sk-test',
+      model: 'openrouter/free',
+      fetchImpl: openRouterFetch,
+    });
+    const streamed = await openRouter.translateStream?.('おはようございます', {
+      sourceLang: 'ja',
+      targetLang: 'vi',
+      contextLines: [],
+    });
+    expect(streamed).toBe('Chào buổi sáng');
+    expect(openRouterBodies).toHaveLength(1);
+    expect(openRouterBodies[0]?.reasoning_effort).toBe('none');
+
+    // Model returning HTTP 400 on bad payload retries once without reasoning_effort, caches rejection, and propagates 400
+    clearThinkingCompatCache();
+    const badBodies: Array<Record<string, unknown>> = [];
+    const badPayloadFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
-      expect('reasoning_effort' in body).toBe(false);
+      badBodies.push(body);
       return new Response(JSON.stringify({ error: { message: 'Bad payload' } }), { status: 400 });
     });
     const llama = createOpenAICompatibleTranslator({
       baseUrl: 'http://proxy.local/v1',
       apiKey: 'sk-test',
       model: 'llama-3.1-8b-instant',
-      fetchImpl: nonReasoningFetch,
+      fetchImpl: badPayloadFetch,
     });
     await expect(
       llama.translateBatch(['Fail'], {
@@ -833,7 +860,18 @@ describe('TextTranslator adapters', () => {
         contextLines: [],
       }),
     ).rejects.toMatchObject({ status: 400 });
-    expect(nonReasoningFetch).toHaveBeenCalledTimes(1);
+    expect(badBodies).toHaveLength(2);
+    expect(badBodies[0]?.reasoning_effort).toBe('none');
+    expect('reasoning_effort' in (badBodies[1] ?? {})).toBe(false);
+    await expect(
+      llama.translateBatch(['Fail again'], {
+        sourceLang: 'en',
+        targetLang: 'vi',
+        contextLines: [],
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(badBodies).toHaveLength(3);
+    expect('reasoning_effort' in (badBodies[2] ?? {})).toBe(false);
 
     // LRU cap 32: populate 32 models (m0..m31), add m32 -> evicts m0
     clearThinkingCompatCache();

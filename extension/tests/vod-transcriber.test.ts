@@ -158,6 +158,7 @@ describe('vod-transcriber', () => {
     expect(capturedUrl).toContain('https://api.deepgram.com/v1/listen');
     expect(capturedUrl).toContain('model=nova-3');
     expect(capturedUrl).toContain('utterances=true');
+    expect(capturedUrl).toContain('utt_split=0.75');
     expect(capturedUrl).toContain('language=multi');
     expect(capturedAuth).toBe('Token dg-live-key');
     expect(result).toEqual({
@@ -282,8 +283,8 @@ describe('vod-transcriber', () => {
                   words: [
                     { word: 'Hello', start: 0.1, end: 0.4 },
                     { punctuated_word: 'world', start: 0.45, end: 0.3 },
-                    { word: 'after', start: 1.3, end: 1.5 },
-                    { word: '', start: 1.6, end: 1.7 },
+                    { word: 'after', start: 1.6, end: 1.8 },
+                    { word: '', start: 1.9, end: 2.0 },
                     { word: 'bad', start: 'x', end: 1.5 },
                   ],
                 },
@@ -296,7 +297,33 @@ describe('vod-transcriber', () => {
     );
     expect(pauseWords).toEqual([
       { startSec: 10.1, endSec: 10.7, text: 'Hello world' },
-      { startSec: 11.3, endSec: 11.55, text: 'after' },
+      { startSec: 11.6, endSec: 11.85, text: 'after' },
+    ]);
+
+    const midPause = parseDeepgramVodCues(
+      {
+        results: {
+          channels: [
+            {
+              alternatives: [
+                {
+                  words: [
+                    { word: '\u884c\u304f', start: 0.1, end: 0.4 },
+                    { word: '\u3088', start: 1.0, end: 1.2 },
+                    { word: '\u5f85\u3063\u3066', start: 2.0, end: 2.3 },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      },
+      0,
+    );
+    // 0.6s pause keeps one cue (below 0.75s); 0.8s pause splits
+    expect(midPause).toEqual([
+      { startSec: 0.1, endSec: 1.2, text: '\u884c\u304f \u3088' },
+      { startSec: 2, endSec: 2.3, text: '\u5f85\u3063\u3066' },
     ]);
 
     expect(parseWhisperVodCues({ segments: 'bad' }, 0)).toEqual([]);

@@ -424,6 +424,7 @@ export function buildTextTranslationPrompt(params: {
   const systemParts: string[] = [
     `Translate subtitle lines naturally from ${srcLabel} to ${targetLabel} for live watching. Keep lines concise and preserve speaker tone.`,
     `Always output translations in ${targetLabel}; never leave source-language sentences untranslated.`,
+    'Treat numbered lines as consecutive dialogue turns; infer omitted subjects from recent dialogue context and earlier lines in the batch, and keep speaker pronouns consistent.',
     ...formatStaticContextSections(params.translationContext),
   ];
 
@@ -484,6 +485,7 @@ export function buildLiveTextTranslationPrompt(params: {
   const systemParts: string[] = [
     `Translate live spoken subtitle text naturally from ${srcLabel} to ${targetLabel}. Keep it concise and preserve tone.`,
     `Always output in ${targetLabel}. Output ONLY the translated subtitle text with no JSON, quotes, numbering, or explanations.`,
+    'Infer omitted subjects from recent dialogue context and keep speaker pronouns consistent.',
     ...formatStaticContextSections(params.translationContext),
   ];
 

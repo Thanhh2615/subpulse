@@ -921,4 +921,45 @@ describe('createVodOffscreenRunner', () => {
     expect(activeRes.ok).toBe(true);
     expect(activeRes.cues?.[0]?.text).toBe('healthy worker result');
   });
+
+  it('cancels only stale jobs strictly below beforeEpoch for the target frame', async () => {
+    const worker = new FakeVodWorker();
+    const runner = createVodOffscreenRunner({
+      workerUrl: 'chrome-extension://id/vod-decode-worker.js',
+      createWorker: () => worker,
+      transcribeWindow: vi.fn(async () => ({
+        provider: 'deepgram' as const,
+        cues: [{ startSec: 0, endSec: 1, text: 'kept' }],
+      })),
+    });
+
+    const baseSource = { kind: 'direct-url' as const, url: 'https://a.example/epoch.mp4' };
+    const pOldFrame0 = runner.processWindow(
+      { tabId: 60, frameId: 0, jobId: 'old-0', epoch: 0, windowStartSec: 0, windowEndSec: 5, sourceLang: 'en', source: baseSource },
+      makeSettings(),
+    );
+    const pNewFrame0 = runner.processWindow(
+      { tabId: 60, frameId: 0, jobId: 'new-0', epoch: 1, windowStartSec: 300, windowEndSec: 305, sourceLang: 'en', source: baseSource },
+      makeSettings(),
+    );
+    const pOldFrame2 = runner.processWindow(
+      { tabId: 60, frameId: 2, jobId: 'old-2', epoch: 0, windowStartSec: 10, windowEndSec: 15, sourceLang: 'en', source: baseSource },
+      makeSettings(),
+    );
+
+    runner.cancelTab(60, { frameId: 0, beforeEpoch: 1 });
+
+    const oldRes = await pOldFrame0;
+    expect(oldRes.ok).toBe(false);
+    if (!oldRes.ok) {
+      expect(oldRes.errorCode).toBe('CANCELLED');
+    }
+
+    worker.emitResult({ ok: true, jobId: '60:0:new-0', pcm16k: new Int16Array(16000).fill(100), sampleRate: 16000, effectiveStartSec: 300, effectiveEndSec: 301 });
+    worker.emitResult({ ok: true, jobId: '60:2:old-2', pcm16k: new Int16Array(16000).fill(100), sampleRate: 16000, effectiveStartSec: 10, effectiveEndSec: 11 });
+
+    const [newRes, otherFrameRes] = await Promise.all([pNewFrame0, pOldFrame2]);
+    expect(newRes.ok).toBe(true);
+    expect(otherFrameRes.ok).toBe(true);
+  });
 });

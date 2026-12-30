@@ -799,6 +799,63 @@ describe('createMediaObserver', () => {
     expect(navResets).toHaveLength(2);
     expect(reports[reports.length - 1]?.hasSubtitles).toBe(false);
 
+    // Non-YouTube timestamp-only query params (?t=300, ?t=1m30s) MUST NOT reset subtitles
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: {
+          source: 'subpulse-page-hook',
+          type: 'VIDEO_NAVIGATION',
+          url: 'https://video.example/watch/42',
+        },
+      }),
+    );
+    expect(navResets).toHaveLength(3);
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: {
+          source: 'subpulse-page-hook',
+          type: 'VIDEO_NAVIGATION',
+          url: 'https://video.example/watch/42?t=300',
+        },
+      }),
+    );
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: {
+          source: 'subpulse-page-hook',
+          type: 'VIDEO_NAVIGATION',
+          url: 'https://video.example/watch/42?t=1m30s',
+        },
+      }),
+    );
+    expect(navResets).toHaveLength(3);
+
+    // Non-timestamp ?t= token values MUST still trigger navigation reset
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: {
+          source: 'subpulse-page-hook',
+          type: 'VIDEO_NAVIGATION',
+          url: 'https://video.example/watch?t=clipA',
+        },
+      }),
+    );
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: {
+          source: 'subpulse-page-hook',
+          type: 'VIDEO_NAVIGATION',
+          url: 'https://video.example/watch?t=clipB',
+        },
+      }),
+    );
+    expect(navResets).toHaveLength(5);
+
     observer.dispose();
   });
 

@@ -21,6 +21,7 @@ export interface TranslationCacheKeyInput {
   readonly customSystemPrompt: string;
   readonly glossaryText: string;
   readonly pageTitle: string;
+  readonly prevContextSig?: string;
   readonly text: string;
 }
 
@@ -147,12 +148,38 @@ function bytesToHex(bytes: Uint8Array): string {
   return hex;
 }
 
+function normalizeContextSignatureText(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[\p{P}\p{S}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120);
+}
+
+/** Build a compact normalized key from the immediately preceding dialogue line. */
+export function buildPrevContextSignature(
+  items: readonly string[],
+  itemIndex: number,
+  contextLines: readonly string[],
+  contextWindowSize: number,
+): string {
+  if (contextWindowSize <= 0) {
+    return '';
+  }
+  const prevRaw =
+    itemIndex > 0
+      ? (items[itemIndex - 1] ?? '')
+      : (contextLines[contextLines.length - 1] ?? '');
+  return normalizeContextSignatureText(prevRaw);
+}
+
 export async function buildTranslationCacheKey(
   input: TranslationCacheKeyInput,
 ): Promise<string> {
   // Hash only non-secret canonical fields; never include API keys or tokens.
   const canonical = JSON.stringify([
-    'v2',
+    'v3',
     input.provider,
     input.model,
     input.sourceLang,
@@ -161,6 +188,7 @@ export async function buildTranslationCacheKey(
     input.customSystemPrompt,
     input.glossaryText,
     input.pageTitle,
+    input.prevContextSig ?? '',
     input.text,
   ]);
   const bytes = encodeUtf8(canonical);
@@ -171,13 +199,13 @@ export async function buildTranslationCacheKey(
     try {
       const digestInput = new Uint8Array(bytes);
       const digest = await subtle.digest('SHA-256', digestInput);
-      return `v2:${bytesToHex(new Uint8Array(digest))}`;
+      return `v3:${bytesToHex(new Uint8Array(digest))}`;
     } catch {
       // Fall through to pure-JS FNV-1a 64-bit hash
     }
   }
 
-  return `v2_fnv1a:${fnv1a64Hex(bytes)}`;
+  return `v3_fnv1a:${fnv1a64Hex(bytes)}`;
 }
 
 export function createMemoryTranslationCache(

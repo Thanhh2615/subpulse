@@ -61,6 +61,7 @@ interface ActiveFinalSlot {
 
 interface ActiveInterimFlight {
   readonly normalizedKey: string;
+  readonly contextPairs: readonly BilingualContextPair[];
   readonly controller: AbortController;
   promise: Promise<string>;
   adoptedByFinal: boolean;
@@ -271,8 +272,29 @@ export function createLiveStreamTranslator(
   const activeFinals: ActiveFinalSlot[] = [];
   let pendingFinal: PendingFinalTask | null = null;
 
-  function cacheGet(source: string): string | undefined {
-    const key = normalizePhraseKey(source);
+  function buildSessionCacheKey(
+    source: string,
+    contextPairs: readonly BilingualContextPair[],
+  ): string {
+    const sourceKey = normalizePhraseKey(source);
+    if (!sourceKey) {
+      return '';
+    }
+    if (contextWindowSize <= 0) {
+      return `|${sourceKey}`;
+    }
+    const prevKey = normalizePhraseKey(contextPairs[contextPairs.length - 1]?.original ?? '').slice(
+      0,
+      120,
+    );
+    return `${prevKey}|${sourceKey}`;
+  }
+
+  function cacheGet(
+    source: string,
+    contextPairs: readonly BilingualContextPair[],
+  ): string | undefined {
+    const key = buildSessionCacheKey(source, contextPairs);
     if (!key) {
       return undefined;
     }
@@ -284,8 +306,12 @@ export function createLiveStreamTranslator(
     return hit;
   }
 
-  function cachePut(source: string, translated: string): void {
-    const key = normalizePhraseKey(source);
+  function cachePut(
+    source: string,
+    translated: string,
+    contextPairs: readonly BilingualContextPair[],
+  ): void {
+    const key = buildSessionCacheKey(source, contextPairs);
     const value = translated.trim();
     if (!key || !value) {
       return;
@@ -352,7 +378,8 @@ export function createLiveStreamTranslator(
     if (disposed || !task.sourceText) {
       return;
     }
-    const cached = cacheGet(task.sourceText);
+    const interimContext = recentContextPairs.slice(-2);
+    const cached = cacheGet(task.sourceText, interimContext);
     if (cached && task.utterance === utteranceId) {
       emitInterimText(
         task.originalFull,
@@ -372,9 +399,9 @@ export function createLiveStreamTranslator(
     const flightEpoch = languageEpoch;
     let lastStreamed = '';
 
-    const interimContext = recentContextPairs.slice(-2);
     const flight: ActiveInterimFlight = {
       normalizedKey: normalizePhraseKey(task.sourceText),
+      contextPairs: interimContext,
       controller,
       promise: Promise.resolve(''),
       adoptedByFinal: false,
@@ -429,7 +456,7 @@ export function createLiveStreamTranslator(
     try {
       const translated = await flightPromise;
       if (translated && !disposed && !controller.signal.aborted && flightEpoch === languageEpoch) {
-        cachePut(task.sourceText, translated);
+        cachePut(task.sourceText, translated, interimContext);
       }
       if (
         disposed ||
@@ -520,12 +547,13 @@ export function createLiveStreamTranslator(
     const slot: ActiveFinalSlot = { seq: task.seq, controller };
     activeFinals.push(slot);
 
+    const taskContext = recentContextPairs;
     try {
       let lastStreamed = '';
       const translated = await runTranslateSingle(
         task.finalText,
         controller.signal,
-        recentContextPairs,
+        taskContext,
         (partial) => {
           if (
             disposed ||
@@ -559,7 +587,7 @@ export function createLiveStreamTranslator(
         return;
       }
       if (translated) {
-        cachePut(task.finalText, translated);
+        cachePut(task.finalText, translated, taskContext);
       }
       const resolvedTranslation = translated || task.fallbackStable || task.finalText;
       emitFinalSuccess(
@@ -620,7 +648,8 @@ export function createLiveStreamTranslator(
     lastTriggeredInterimKey = '';
     lastStableTranslated = '';
 
-    const cached = cacheGet(trimmed);
+    const dispatchContext = recentContextPairs;
+    const cached = cacheGet(trimmed, dispatchContext);
     if (cached) {
       adoptedFlight?.controller.abort();
       if (activeFinals.length >= MAX_CONCURRENT_FINALS) {
@@ -652,7 +681,7 @@ export function createLiveStreamTranslator(
           }
           const clean = translated.trim();
           if (clean) {
-            cachePut(trimmed, clean);
+            cachePut(trimmed, clean, adoptedFlight.contextPairs);
           }
           emitFinalSuccess(
             seq,

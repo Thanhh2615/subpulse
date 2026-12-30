@@ -1183,4 +1183,188 @@ describe('vod-audio-lookahead v2', () => {
     expect(cancelSpy).not.toHaveBeenCalled();
     lookahead.dispose();
   });
+
+  it('sends monotonic beforeEpoch matching subsequent post-seek request epoch', async () => {
+    const requests: VodContentWindowRequest[] = [];
+    const cancelSpy = vi.fn();
+    const lookahead = createVodAudioLookahead({
+      postPageHookMessage: () => {},
+      getPageUrl: () => 'https://watch.example/v/epoch',
+      cancelVodTab: cancelSpy,
+      processVodWindow: vi.fn(async (req): Promise<VodProcessWindowResponse> => {
+        requests.push(req);
+        return {
+          ok: true,
+          provider: 'deepgram',
+          effectiveStartSec: req.windowStartSec,
+          effectiveEndSec: req.windowEndSec,
+          cues: [],
+        };
+      }),
+      onVodCuesUpdated: () => {},
+    });
+
+    lookahead.updateSettings(
+      createPublicSettings({ experimentalVodLookahead: true, lookaheadSeconds: 30 }),
+      true,
+    );
+    lookahead.setFrameActive(true);
+    lookahead.attachMedia(createFakeVideo({ duration: 600, currentTime: 0 }));
+
+    await vi.waitFor(() => {
+      expect(requests.length).toBeGreaterThanOrEqual(1);
+    });
+    const preSeekEpoch = requests[0]?.epoch;
+    expect(typeof preSeekEpoch).toBe('number');
+
+    const countBeforeSeek = requests.length;
+    cancelSpy.mockClear();
+    lookahead.onSeeked(300);
+
+    await vi.waitFor(() => {
+      expect(requests.length).toBeGreaterThan(countBeforeSeek);
+    });
+    const postSeekEpoch = requests[countBeforeSeek]?.epoch;
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(cancelSpy).toHaveBeenCalledWith(postSeekEpoch);
+    expect(postSeekEpoch).toBeGreaterThan(preSeekEpoch ?? -1);
+    lookahead.dispose();
+  });
+
+  it('schedules a delayed non-tight-loop retry when CANCELLED arrives on a paused video with no in-flight jobs', async () => {
+    vi.useFakeTimers();
+    try {
+      let attempts = 0;
+      const lookahead = createVodAudioLookahead({
+        postPageHookMessage: () => {},
+        nowMs: () => Date.now(),
+        getPageUrl: () => 'https://watch.example/v/paused-cancel',
+        processVodWindow: vi.fn(async (): Promise<VodProcessWindowResponse> => {
+          attempts += 1;
+          if (attempts <= 2) {
+            return { ok: false, errorCode: 'CANCELLED', error: 'still draining' };
+          }
+          return {
+            ok: true,
+            provider: 'deepgram',
+            effectiveStartSec: 0,
+            effectiveEndSec: 5,
+            cues: [{ startSec: 0.5, endSec: 2, text: 'recovered' }],
+          };
+        }),
+        onVodCuesUpdated: () => {},
+      });
+
+      lookahead.updateSettings(
+        createPublicSettings({ experimentalVodLookahead: true, lookaheadSeconds: 30 }),
+        true,
+      );
+      lookahead.setFrameActive(true);
+      lookahead.attachMedia(createFakeVideo({ duration: 120, currentTime: 0 }));
+
+      for (let i = 0; i < 10; i += 1) {
+        await Promise.resolve();
+      }
+      expect(attempts).toBe(2);
+
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(attempts).toBeGreaterThan(2);
+      lookahead.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retries a verified HLS window once on FETCH_BLOCKED before marking it covered', async () => {
+    vi.useFakeTimers();
+    try {
+      const windowAttempts = new Map<string, number>();
+      const requests: VodContentWindowRequest[] = [];
+      const lookahead = createVodAudioLookahead({
+        postPageHookMessage: () => {},
+        nowMs: () => Date.now(),
+        getPageUrl: () => 'https://stream.example/watch',
+        processVodWindow: vi.fn(async (req): Promise<VodProcessWindowResponse> => {
+          requests.push(req);
+          const key = `${req.windowStartSec}-${req.windowEndSec}`;
+          const attempt = (windowAttempts.get(key) ?? 0) + 1;
+          windowAttempts.set(key, attempt);
+          if (req.windowStartSec === 0) {
+            return {
+              ok: true,
+              provider: 'deepgram',
+              effectiveStartSec: req.windowStartSec,
+              effectiveEndSec: req.windowEndSec,
+              cues: [],
+            };
+          }
+          if (key === '5-20' && attempt === 1) {
+            return { ok: false, errorCode: 'FETCH_BLOCKED', error: 'Transient CDN 403' };
+          }
+          if (key === '20-35') {
+            return { ok: false, errorCode: 'FETCH_BLOCKED', error: 'Broken segment' };
+          }
+          return {
+            ok: true,
+            provider: 'deepgram',
+            effectiveStartSec: req.windowStartSec,
+            effectiveEndSec: req.windowEndSec,
+            cues: [{ startSec: req.windowStartSec + 1, endSec: req.windowStartSec + 3, text: `ok-${key}` }],
+          };
+        }),
+        onVodCuesUpdated: () => {},
+      });
+
+      lookahead.updateSettings(
+        createPublicSettings({ experimentalVodLookahead: true, lookaheadSeconds: 45 }),
+        true,
+      );
+      lookahead.setFrameActive(true);
+      lookahead.attachMedia(createFakeVideo({ src: 'blob:https://stream.example/hls', duration: 120, currentTime: 0 }));
+      lookahead.handlePageHookMessage({
+        type: 'VOD_HLS_MANIFEST',
+        manifest: {
+          url: 'https://cdn.example/master.m3u8',
+          isMaster: false,
+          hasEndList: true,
+          hasEncryptionKey: false,
+          isSubtitlePlaylist: false,
+        },
+      });
+
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(windowAttempts.get('5-20')).toBe(2);
+      expect(windowAttempts.get('20-35')).toBe(2);
+      expect(requests.some((r) => r.windowStartSec >= 35)).toBe(true);
+      lookahead.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('sends unscoped cancelVodTab() on dispose so a reloaded subframe starting at epoch 0 is not poisoned', async () => {
+    const cancelSpy = vi.fn();
+    const lookahead = createVodAudioLookahead({
+      postPageHookMessage: () => {},
+      getPageUrl: () => 'https://watch.example/v/dispose-unscoped',
+      cancelVodTab: cancelSpy,
+      processVodWindow: vi.fn(
+        async (): Promise<VodProcessWindowResponse> =>
+          new Promise<VodProcessWindowResponse>(() => {}),
+      ),
+      onVodCuesUpdated: () => {},
+    });
+
+    lookahead.updateSettings(
+      createPublicSettings({ experimentalVodLookahead: true, lookaheadSeconds: 30 }),
+      true,
+    );
+    lookahead.setFrameActive(true);
+    lookahead.attachMedia(createFakeVideo({ duration: 120, currentTime: 0 }));
+
+    cancelSpy.mockClear();
+    lookahead.dispose();
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(cancelSpy).toHaveBeenCalledWith();
+  });
 });

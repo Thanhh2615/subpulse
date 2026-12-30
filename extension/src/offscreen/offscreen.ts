@@ -225,7 +225,14 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
     if (message.type === 'OFFSCREEN_VOD_CANCEL') {
-      vodRunner.cancelTab(message.tabId);
+      if (message.frameId !== undefined || message.beforeEpoch !== undefined) {
+        vodRunner.cancelTab(message.tabId, {
+          ...(message.frameId !== undefined ? { frameId: message.frameId } : {}),
+          ...(message.beforeEpoch !== undefined ? { beforeEpoch: message.beforeEpoch } : {}),
+        });
+      } else {
+        vodRunner.cancelTab(message.tabId);
+      }
       sendResponse({ ok: true });
       return false;
     }

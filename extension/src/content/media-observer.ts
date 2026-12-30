@@ -5,6 +5,7 @@ import {
   parseSubtitles,
   type SubtitleFormat,
 } from '../core/subtitle-parser';
+import { normalizeVideoNavigationKey } from '../shared/navigation-key';
 import type { FramePresenceReport, SubtitleCue } from '../shared/types';
 
 export interface MediaObserverCallbacks {
@@ -211,18 +212,7 @@ function extractVisibleDomCaption(): string {
   return '';
 }
 
-function normalizeNavigationKey(rawHref: string): string {
-  try {
-    const parsed = new URL(rawHref);
-    parsed.hash = '';
-    if (parsed.searchParams.has('v')) {
-      parsed.searchParams.delete('t');
-    }
-    return parsed.href;
-  } catch {
-    return rawHref;
-  }
-}
+const normalizeNavigationKey = normalizeVideoNavigationKey;
 
 export function createMediaObserver(
   callbacks: MediaObserverCallbacks,

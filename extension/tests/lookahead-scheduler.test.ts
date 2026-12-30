@@ -782,22 +782,19 @@ describe('createLookaheadScheduler', () => {
     expect(calls[0]?.items).toEqual(['Cue 0', 'Cue 1']);
     expect(calls[0]?.signal.aborted).toBe(false);
 
+    // Buffer-aware gate: batch 1 covers playback and Cue 2 is >= 4s ahead, so the override alone
+    // does not start a context-blind sibling batch
     scheduler.updateConfig({ maxConcurrency: 2 });
-    expect(translateBatch).toHaveBeenCalledTimes(2);
-    expect(calls[1]?.items).toEqual(['Cue 2', 'Cue 3']);
-    expect(calls[0]?.signal.aborted).toBe(false);
-    expect(calls[1]?.signal.aborted).toBe(false);
+    expect(translateBatch).toHaveBeenCalledTimes(1);
 
     scheduler.updateConfig({ maxConcurrency: null });
     expect(calls[0]?.signal.aborted).toBe(false);
-    expect(calls[1]?.signal.aborted).toBe(false);
 
-    // Clearing the override restores auto concurrency (1 when contextSize > 0): resolving
-    // one of two in-flight batches must not dispatch a third while the sibling is pending.
     deferreds[0]?.resolve(['VI:Cue 0', 'VI:Cue 1']);
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(translateBatch).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => {
+      expect(translateBatch).toHaveBeenCalledTimes(2);
+    });
+    expect(calls[1]?.items).toEqual(['Cue 2', 'Cue 3']);
 
     deferreds[1]?.resolve(['VI:Cue 2', 'VI:Cue 3']);
     await vi.waitFor(() => {
@@ -997,9 +994,76 @@ describe('createLookaheadScheduler', () => {
 
     now = 17_500;
     scheduler.updatePlaybackTime(2);
-    expect(translateBatch).toHaveBeenCalledTimes(3);
+    // Buffer-aware gate: the in-flight batch covers playback, so the sibling waits for its context
+    expect(translateBatch).toHaveBeenCalledTimes(2);
     expect(itemsSeen[1]).toEqual(['Cue 0', 'Cue 1']);
+    deferreds[0]?.resolve(['VI:Cue 0', 'VI:Cue 1']);
+    await vi.waitFor(() => {
+      expect(translateBatch).toHaveBeenCalledTimes(3);
+    });
     expect(itemsSeen[2]).toEqual(['Cue 2', 'Cue 3']);
     scheduler.dispose();
+  });
+
+  it('waits for the covering sibling batch so context pairs carry translations, and only parallelizes when playback starves', async () => {
+    const cues: SubtitleCue[] = Array.from({ length: 6 }, (_, i) => ({
+      startSec: i * 4,
+      endSec: i * 4 + 3,
+      text: `Cue ${i}`,
+    }));
+    const deferreds: Array<ReturnType<typeof makeDeferred<string[]>>> = [];
+    const pairsSeen: Array<readonly { original: string; translated?: string }[] | undefined> = [];
+    const translateBatch = vi.fn(
+      (
+        _items: readonly string[],
+        _ctx: readonly string[],
+        _signal: AbortSignal,
+        contextPairs?: readonly { original: string; translated?: string }[],
+      ) => {
+        pairsSeen.push(contextPairs);
+        const d = makeDeferred<string[]>();
+        deferreds.push(d);
+        return d.promise;
+      },
+    );
+    const scheduler = createLookaheadScheduler({
+      translateBatch,
+      lookaheadSeconds: 30,
+      batchSize: 2,
+      contextSize: 4,
+      maxConcurrency: 2,
+    });
+
+    // Batch 1 covers playback at 0 and the next cue is >= 4s ahead -> sibling waits
+    scheduler.setCues(cues, 0);
+    expect(translateBatch).toHaveBeenCalledTimes(1);
+    deferreds[0]?.resolve(['VI:Cue 0', 'VI:Cue 1']);
+    await vi.waitFor(() => {
+      expect(translateBatch).toHaveBeenCalledTimes(2);
+    });
+    expect(pairsSeen[1]).toEqual([
+      { original: 'Cue 0', translated: 'VI:Cue 0' },
+      { original: 'Cue 1', translated: 'VI:Cue 1' },
+    ]);
+    scheduler.dispose();
+
+    // Playback in a gap no in-flight batch covers, with the next cue < 4s away -> parallel
+    const starvedDeferreds: Array<ReturnType<typeof makeDeferred<string[]>>> = [];
+    const starved = createLookaheadScheduler({
+      translateBatch: vi.fn(() => {
+        const d = makeDeferred<string[]>();
+        starvedDeferreds.push(d);
+        return d.promise;
+      }),
+      lookaheadSeconds: 30,
+      batchSize: 1,
+      contextSize: 4,
+      maxConcurrency: 2,
+    });
+    starved.setCues(cues, 0);
+    expect(starvedDeferreds).toHaveLength(1);
+    starved.updatePlaybackTime(3.5);
+    expect(starvedDeferreds).toHaveLength(2);
+    starved.dispose();
   });
 });

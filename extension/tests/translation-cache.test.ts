@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  buildPrevContextSignature,
   buildTranslationCacheKey,
   createIndexedDbTranslationCache,
   createMemoryTranslationCache,
@@ -295,7 +296,7 @@ describe('translation-cache', () => {
     const keyA = await buildTranslationCacheKey(baseInput);
     const keyB = await buildTranslationCacheKey({ ...baseInput });
     expect(keyA).toBe(keyB);
-    expect(keyA.startsWith('v2:')).toBe(true);
+    expect(keyA.startsWith('v3:')).toBe(true);
     expect(keyA.length).toBeGreaterThanOrEqual(16);
     expect(keyA).not.toContain('Hello world');
 
@@ -317,6 +318,9 @@ describe('translation-cache', () => {
     expect(await buildTranslationCacheKey({ ...baseInput, glossaryText: 'A = B' })).not.toBe(keyA);
     expect(await buildTranslationCacheKey({ ...baseInput, pageTitle: 'Episode 2' })).not.toBe(keyA);
     expect(await buildTranslationCacheKey({ ...baseInput, text: 'Goodbye' })).not.toBe(keyA);
+    expect(
+      await buildTranslationCacheKey({ ...baseInput, prevContextSig: 'earlier line' }),
+    ).not.toBe(keyA);
 
     // Fallback to pure-JS FNV-1a 64-bit when crypto.subtle is unavailable
     vi.stubGlobal('crypto', {});
@@ -324,7 +328,7 @@ describe('translation-cache', () => {
     const fnvB = await buildTranslationCacheKey({ ...baseInput });
     const fnvOther = await buildTranslationCacheKey({ ...baseInput, text: 'Different' });
     expect(fnvA).toBe(fnvB);
-    expect(fnvA.startsWith('v2_fnv1a:')).toBe(true);
+    expect(fnvA.startsWith('v3_fnv1a:')).toBe(true);
     expect(fnvA).not.toBe(fnvOther);
     expect(fnvA.length).toBeGreaterThanOrEqual(16);
   });
@@ -458,5 +462,55 @@ describe('translation-cache', () => {
     // After clear completes, stale read must NOT have resurrected k1 in L1 or IDB
     expect(await readerCache.size()).toBe(0);
     expect((await readerCache.getMany(['k1'])).has('k1')).toBe(false);
+  });
+
+  it('builds normalized single-line prevContextSig and empties it when contextWindowSize is 0', async () => {
+    expect(buildPrevContextSignature(['A', 'B'], 0, ['  First   line! '], 4)).toBe('first line');
+    expect(buildPrevContextSignature(['  First\tLine  ', 'Second'], 1, ['Older'], 4)).toBe(
+      'first line',
+    );
+    expect(buildPrevContextSignature(['A', 'B'], 1, ['Older'], 0)).toBe('');
+
+    const longPrev = 'A'.repeat(200);
+    expect(buildPrevContextSignature(['A'], 0, [longPrev], 4).length).toBeLessThanOrEqual(120);
+
+    const k1 = await buildTranslationCacheKey({
+      provider: 'openai-compatible',
+      model: 'm1',
+      sourceLang: 'ja',
+      targetLang: 'vi',
+      promptPreset: 'cinema',
+      customSystemPrompt: '',
+      glossaryText: '',
+      pageTitle: '',
+      prevContextSig: '行くよ',
+      text: '待って',
+    });
+    const k2 = await buildTranslationCacheKey({
+      provider: 'openai-compatible',
+      model: 'm1',
+      sourceLang: 'ja',
+      targetLang: 'vi',
+      promptPreset: 'cinema',
+      customSystemPrompt: '',
+      glossaryText: '',
+      pageTitle: '',
+      prevContextSig: '行くよ',
+      text: '待って',
+    });
+    const k3 = await buildTranslationCacheKey({
+      provider: 'openai-compatible',
+      model: 'm1',
+      sourceLang: 'ja',
+      targetLang: 'vi',
+      promptPreset: 'cinema',
+      customSystemPrompt: '',
+      glossaryText: '',
+      pageTitle: '',
+      prevContextSig: '帰りなさい',
+      text: '待って',
+    });
+    expect(k1).toBe(k2);
+    expect(k1).not.toBe(k3);
   });
 });

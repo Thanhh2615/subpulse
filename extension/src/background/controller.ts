@@ -25,10 +25,13 @@ import type {
   VodProcessWindowResponse,
 } from '../shared/types';
 import {
+  buildPrevContextSignature,
   buildTranslationCacheKey,
   type TranslationCache,
   type TranslationCacheEntry,
 } from './translation-cache';
+import { normalizeVideoNavigationKey } from '../shared/navigation-key';
+import type { VodCancelScope } from '../offscreen/vod-offscreen-runner';
 import type { VodHeaderRuleService } from './vod-header-rules';
 
 export interface StartOffscreenResult {
@@ -78,6 +81,7 @@ export interface BackgroundDeps {
     settings: SubPulseSettings,
     contextPairs?: readonly BilingualContextPair[],
     pageContext?: PageContextInfo | null,
+    signal?: AbortSignal,
   ) => Promise<readonly string[]>;
   readonly vodHeaderRules?: VodHeaderRuleService;
   readonly isTabActive?: (tabId: number) => Promise<boolean>;
@@ -85,7 +89,10 @@ export interface BackgroundDeps {
     request: VodProcessWindowRequest,
     settings: SubPulseSettings,
   ) => Promise<VodProcessWindowResponse>;
-  readonly cancelOffscreenVodTab?: (tabId: number) => Promise<void>;
+  readonly cancelOffscreenVodTab?: (
+    tabId: number,
+    scope?: VodCancelScope,
+  ) => Promise<void>;
   readonly translationCache?: TranslationCache;
 }
 
@@ -115,7 +122,9 @@ export interface BackgroundController {
     msg: Extract<RuntimeMessage, { readonly type: 'TRANSLATE_BATCH' }>,
     senderTabId?: number,
     tabPageContext?: PageContextInfo | null,
+    senderFrameId?: number,
   ): Promise<TranslateBatchResponse>;
+  handleTranslateCancel(requestId: string, senderTabId?: number, senderFrameId?: number): void;
   handleVodProcessWindow(
     tabId: number,
     frameId: number,
@@ -123,7 +132,11 @@ export interface BackgroundController {
     senderTabActive?: boolean,
     senderTabUrl?: string,
   ): Promise<VodProcessWindowResponse>;
-  handleVodCancelTab(tabId: number, frameId?: number): Promise<void>;
+  handleVodCancelTab(
+    tabId: number,
+    frameId?: number,
+    beforeEpoch?: number,
+  ): Promise<void>;
   handleStartCapture(tabId: number): Promise<TabStatusResponse>;
   handleStopCapture(tabId?: number): Promise<TabStatusResponse>;
   handleOffscreenEvent(tabId: number, payload: HudSubtitlePayload): Promise<void>;
@@ -165,21 +178,7 @@ function estimateBase64ByteLength(raw: string): number {
   return Math.max(0, Math.floor((cleaned.length * 3) / 4) - pad);
 }
 
-function normalizeVodNavKey(rawUrl?: string): string {
-  if (!rawUrl) {
-    return '';
-  }
-  try {
-    const parsed = new URL(rawUrl);
-    parsed.hash = '';
-    if (parsed.searchParams.has('v')) {
-      parsed.searchParams.delete('t');
-    }
-    return parsed.href;
-  } catch {
-    return rawUrl;
-  }
-}
+const normalizeVodNavKey = normalizeVideoNavigationKey;
 
 function isVadSegmentProvider(provider: SubPulseSettings['audioProvider']): boolean {
   return (
@@ -257,6 +256,43 @@ function resolveTranslatorMeta(settings: SubPulseSettings): {
   }
 }
 
+/**
+ * Rebuild the bilingual context for a batch whose cached items were removed from the LLM call:
+ * leading/interior cache hits are appended as reference-only pairs so pronouns stay consistent.
+ */
+function buildMissedBatchContext(
+  items: readonly string[],
+  resolved: readonly string[],
+  missedIndices: readonly number[],
+  baseLines: readonly string[],
+  basePairs: readonly BilingualContextPair[] | undefined,
+  windowSize: number,
+): { readonly lines: readonly string[]; readonly pairs: readonly BilingualContextPair[] } {
+  if (windowSize <= 0) {
+    return { lines: [], pairs: [] };
+  }
+  const firstMiss = missedIndices[0] ?? 0;
+  const missedSet = new Set(missedIndices);
+  const lines = [...baseLines];
+  const pairs: BilingualContextPair[] = [...(basePairs ?? [])];
+  for (let i = 0; i < items.length; i += 1) {
+    const translated = resolved[i];
+    if (missedSet.has(i) || !translated) {
+      continue;
+    }
+    const original = items[i] ?? '';
+    if (!original) {
+      continue;
+    }
+    const lastMiss = missedIndices[missedIndices.length - 1] ?? 0;
+    if (i < firstMiss || i < lastMiss) {
+      lines.push(original);
+      pairs.push({ original, translated });
+    }
+  }
+  return { lines: lines.slice(-windowSize), pairs: pairs.slice(-windowSize) };
+}
+
 export function createBackgroundController(
   deps: BackgroundDeps,
 ): BackgroundController {
@@ -269,11 +305,29 @@ export function createBackgroundController(
   let settingsSwapGeneration = 0;
   let captureLifecycleChain: Promise<void> = Promise.resolve();
   const removedTabIds = new Set<number>();
+  const activeTranslateControllers = new Map<
+    string,
+    { readonly tabId: number; readonly controller: AbortController }
+  >();
 
+  function abortTabTranslations(tabId: number): void {
+    for (const [key, entry] of Array.from(activeTranslateControllers.entries())) {
+      if (entry.tabId === tabId) {
+        entry.controller.abort();
+        activeTranslateControllers.delete(key);
+      }
+    }
+  }
+
+  interface VodInFlightJobInfo {
+    readonly frameId: number;
+    readonly epoch: number;
+  }
   interface VodTabJobState {
     generation: number;
     lastFrameId: number;
-    inFlightJobs: Map<string, number>;
+    inFlightJobs: Map<string, VodInFlightJobInfo>;
+    minValidEpochByFrame: Map<number, number>;
     lastNavKey: string;
   }
   const vodTabJobs = new Map<number, VodTabJobState>();
@@ -284,7 +338,13 @@ export function createBackgroundController(
   function ensureVodTabJob(tabId: number): VodTabJobState {
     let entry = vodTabJobs.get(tabId);
     if (!entry) {
-      entry = { generation: 0, lastFrameId: 0, inFlightJobs: new Map<string, number>(), lastNavKey: '' };
+      entry = {
+        generation: 0,
+        lastFrameId: 0,
+        inFlightJobs: new Map<string, VodInFlightJobInfo>(),
+        minValidEpochByFrame: new Map<number, number>(),
+        lastNavKey: '',
+      };
       vodTabJobs.set(tabId, entry);
     }
     return entry;
@@ -309,13 +369,44 @@ export function createBackgroundController(
     return next;
   }
 
-  async function cancelVodForTab(tabId: number, expectedFrameId?: number): Promise<void> {
+  async function cancelVodForTab(
+    tabId: number,
+    expectedFrameId?: number,
+    beforeEpoch?: number,
+  ): Promise<void> {
+    const hasValidEpoch =
+      typeof beforeEpoch === 'number' && Number.isFinite(beforeEpoch);
+    if (hasValidEpoch) {
+      const targetFrameId = expectedFrameId ?? 0;
+      const entry = ensureVodTabJob(tabId);
+      const prevMin = entry.minValidEpochByFrame.get(targetFrameId) ?? 0;
+      entry.minValidEpochByFrame.set(targetFrameId, Math.max(prevMin, beforeEpoch));
+      for (const [key, info] of Array.from(entry.inFlightJobs.entries())) {
+        if (info.frameId === targetFrameId && info.epoch < beforeEpoch) {
+          entry.inFlightJobs.delete(key);
+        }
+      }
+      await enqueueVodCancelChain(tabId, async () => {
+        await deps
+          .cancelOffscreenVodTab?.(tabId, { frameId: targetFrameId, beforeEpoch })
+          .catch(() => {});
+        const latest = vodTabJobs.get(tabId);
+        if (!latest || latest.inFlightJobs.size === 0) {
+          await deps.vodHeaderRules?.clearRuleForTab(tabId).catch(() => {});
+        }
+      });
+      return;
+    }
+
     const entry = vodTabJobs.get(tabId);
     if (expectedFrameId !== undefined) {
       if (!entry) {
         return;
       }
-      const hasFrameInFlight = Array.from(entry.inFlightJobs.values()).includes(expectedFrameId);
+      entry.minValidEpochByFrame.delete(expectedFrameId);
+      const hasFrameInFlight = Array.from(entry.inFlightJobs.values()).some(
+        (info) => info.frameId === expectedFrameId,
+      );
       if (!hasFrameInFlight && (entry.inFlightJobs.size > 0 || entry.lastFrameId !== expectedFrameId)) {
         return;
       }
@@ -323,6 +414,9 @@ export function createBackgroundController(
     if (entry) {
       entry.generation += 1;
       entry.inFlightJobs.clear();
+      if (expectedFrameId === undefined) {
+        entry.minValidEpochByFrame.clear();
+      }
     }
     await enqueueVodCancelChain(tabId, async () => {
       await deps.cancelOffscreenVodTab?.(tabId).catch(() => {});
@@ -906,6 +1000,7 @@ export function createBackgroundController(
       removedTabIds.add(tabId);
       fallbackHudRevealTabIds.delete(tabId);
       reportedTabs.delete(tabId);
+      abortTabTranslations(tabId);
       await cancelVodForTab(tabId);
       vodTabJobs.delete(tabId);
       return runSerializedCapture(async () => {
@@ -924,6 +1019,7 @@ export function createBackgroundController(
     async handleTabNavigated(tabId: number, url?: string): Promise<void> {
       fallbackHudRevealTabIds.delete(tabId);
       reportedTabs.delete(tabId);
+      abortTabTranslations(tabId);
       await cancelVodForTab(tabId);
       const vodJob = vodTabJobs.get(tabId);
       if (vodJob) {
@@ -1026,21 +1122,102 @@ export function createBackgroundController(
       }
     },
 
+    handleTranslateCancel(requestId: string, senderTabId?: number, senderFrameId?: number): void {
+      if (typeof requestId !== 'string') {
+        return;
+      }
+      const trimmed = requestId.trim();
+      if (!trimmed) {
+        return;
+      }
+      const key = `${senderTabId ?? 0}:${senderFrameId ?? 0}:${trimmed}`;
+      const entry = activeTranslateControllers.get(key);
+      if (!entry) {
+        return;
+      }
+      activeTranslateControllers.delete(key);
+      entry.controller.abort();
+    },
+
     async handleTranslateBatch(
       msg: Extract<RuntimeMessage, { readonly type: 'TRANSLATE_BATCH' }>,
       senderTabId?: number,
       tabPageContext?: PageContextInfo | null,
+      senderFrameId?: number,
     ): Promise<TranslateBatchResponse> {
+      const trimmedReqId =
+        typeof msg.requestId === 'string' &&
+        msg.requestId.trim().length > 0 &&
+        msg.requestId.length <= 128
+          ? msg.requestId.trim()
+          : '';
+      const reqKey = trimmedReqId ? `${senderTabId ?? 0}:${senderFrameId ?? 0}:${trimmedReqId}` : '';
+      const controller = reqKey ? new AbortController() : null;
+      if (reqKey && controller) {
+        const previous = activeTranslateControllers.get(reqKey);
+        if (previous) {
+          previous.controller.abort();
+        }
+        activeTranslateControllers.set(reqKey, {
+          tabId: senderTabId ?? 0,
+          controller,
+        });
+      }
+      const signal = controller?.signal;
+      const cancelledResponse: TranslateBatchResponse = {
+        ok: false,
+        error: '[SubPulse:Background] Translation request cancelled',
+      };
+
+      const invokeTranslateBatch = (
+        batchItems: readonly string[],
+        resolvedPageContext: PageContextInfo | null,
+        settings: SubPulseSettings,
+        contextOverride?: {
+          readonly lines: readonly string[];
+          readonly pairs: readonly BilingualContextPair[];
+        },
+      ): Promise<readonly string[]> => {
+        const ctxLines = contextOverride?.lines ?? msg.contextLines;
+        const ctxPairs = contextOverride?.pairs ?? msg.contextPairs;
+        return signal
+          ? deps.translateBatch(
+              batchItems,
+              ctxLines,
+              msg.sourceLang,
+              msg.targetLang,
+              settings,
+              ctxPairs,
+              resolvedPageContext,
+              signal,
+            )
+          : deps.translateBatch(
+              batchItems,
+              ctxLines,
+              msg.sourceLang,
+              msg.targetLang,
+              settings,
+              ctxPairs,
+              resolvedPageContext,
+            );
+      };
+
       try {
         if (msg.items.length === 0) {
           return { ok: true, translations: [] };
         }
         const settings = await deps.loadSettings();
+        if (signal?.aborted) {
+          return cancelledResponse;
+        }
         const storedPage =
           senderTabId !== undefined ? tabStates.get(senderTabId)?.pageContext : null;
         let resolvedTabContext = tabPageContext ?? null;
         if (!sanitizePageContext(resolvedTabContext)?.title && senderTabId !== undefined && deps.getTabPageContext) {
           resolvedTabContext = await deps.getTabPageContext(senderTabId).catch(() => null);
+        }
+        if (signal?.aborted) {
+          return cancelledResponse;
         }
         const resolvedPageContext = settings.autoPageContext
           ? mergePageContext(
@@ -1054,22 +1231,21 @@ export function createBackgroundController(
 
         const cache = deps.translationCache;
         if (!cache) {
-          const translations = await deps.translateBatch(
+          const translations = await invokeTranslateBatch(
             msg.items,
-            msg.contextLines,
-            msg.sourceLang,
-            msg.targetLang,
-            settings,
-            msg.contextPairs,
             resolvedPageContext,
+            settings,
           );
+          if (signal?.aborted) {
+            return cancelledResponse;
+          }
           return { ok: true, translations };
         }
 
         const { provider, model } = resolveTranslatorMeta(settings);
         const pageTitle = resolvedPageContext?.title ?? '';
         const keys = await Promise.all(
-          msg.items.map((text) =>
+          msg.items.map((text, idx) =>
             buildTranslationCacheKey({
               provider,
               model,
@@ -1079,6 +1255,12 @@ export function createBackgroundController(
               customSystemPrompt: settings.customSystemPrompt,
               glossaryText: settings.glossaryText,
               pageTitle,
+              prevContextSig: buildPrevContextSignature(
+                msg.items,
+                idx,
+                msg.contextLines,
+                settings.contextWindowSize,
+              ),
               text,
             }),
           ),
@@ -1089,6 +1271,9 @@ export function createBackgroundController(
           cachedHits = await cache.getMany(keys);
         } catch (cacheErr: unknown) {
           console.warn('[SubPulse:Background] Translation cache read failed', cacheErr);
+        }
+        if (signal?.aborted) {
+          return cancelledResponse;
         }
 
         const resolved = new Array<string>(msg.items.length).fill('');
@@ -1111,15 +1296,22 @@ export function createBackgroundController(
           return { ok: true, translations: resolved };
         }
 
-        const fresh = await deps.translateBatch(
+        const fresh = await invokeTranslateBatch(
           missedItems,
-          msg.contextLines,
-          msg.sourceLang,
-          msg.targetLang,
-          settings,
-          msg.contextPairs,
           resolvedPageContext,
+          settings,
+          buildMissedBatchContext(
+            msg.items,
+            resolved,
+            missedIndices,
+            msg.contextLines,
+            msg.contextPairs,
+            settings.contextWindowSize,
+          ),
         );
+        if (signal?.aborted) {
+          return cancelledResponse;
+        }
 
         const toStore: TranslationCacheEntry[] = [];
         for (let j = 0; j < missedIndices.length; j += 1) {
@@ -1143,6 +1335,9 @@ export function createBackgroundController(
 
         return { ok: true, translations: resolved };
       } catch (err: unknown) {
+        if (signal?.aborted) {
+          return cancelledResponse;
+        }
         const message =
           err instanceof Error
             ? err.message
@@ -1158,6 +1353,10 @@ export function createBackgroundController(
           ok: false,
           error: message,
         };
+      } finally {
+        if (reqKey && controller && activeTranslateControllers.get(reqKey)?.controller === controller) {
+          activeTranslateControllers.delete(reqKey);
+        }
       }
     },
 
@@ -1213,9 +1412,13 @@ export function createBackgroundController(
         }
       }
 
+      const hasRequestEpoch =
+        typeof request.epoch === 'number' && Number.isFinite(request.epoch);
+      const reqEpoch = hasRequestEpoch ? request.epoch ?? 0 : 0;
+
       for (let cancelWaitAttempt = 0; cancelWaitAttempt < 16; cancelWaitAttempt += 1) {
         const pendingGlobal = globalVodCancelBarrier;
-        const pendingCancel = vodCancelChains.get(tabId);
+        const pendingCancel = hasRequestEpoch ? null : vodCancelChains.get(tabId);
         if (!pendingGlobal && !pendingCancel) {
           break;
         }
@@ -1233,7 +1436,7 @@ export function createBackgroundController(
           };
         }
       }
-      if (globalVodCancelBarrier || vodCancelChains.has(tabId)) {
+      if (globalVodCancelBarrier || (!hasRequestEpoch && vodCancelChains.has(tabId))) {
         return {
           ok: false,
           errorCode: 'CANCELLED',
@@ -1242,6 +1445,13 @@ export function createBackgroundController(
       }
 
       const vodJob = ensureVodTabJob(tabId);
+      if (hasRequestEpoch && reqEpoch < (vodJob.minValidEpochByFrame.get(frameId) ?? 0)) {
+        return {
+          ok: false,
+          errorCode: 'CANCELLED',
+          error: '[SubPulse:Background] VOD job superseded by newer seek epoch',
+        };
+      }
       const jobKey = `${frameId}:${request.jobId}`;
       if (vodJob.inFlightJobs.has(jobKey)) {
         return {
@@ -1252,7 +1462,7 @@ export function createBackgroundController(
       }
       const myGen = vodJob.generation;
       vodJob.lastFrameId = frameId;
-      vodJob.inFlightJobs.set(jobKey, frameId);
+      vodJob.inFlightJobs.set(jobKey, { frameId, epoch: reqEpoch });
       const navUrl =
         request.source.kind !== 'mse-segment' && request.source.pageUrl
           ? request.source.pageUrl
@@ -1261,8 +1471,15 @@ export function createBackgroundController(
         vodJob.lastNavKey = normalizeVodNavKey(navUrl);
       }
 
-      const isStale = (): boolean =>
-        removedTabIds.has(tabId) || vodTabJobs.get(tabId)?.generation !== myGen;
+      const isStale = (): boolean => {
+        const latest = vodTabJobs.get(tabId);
+        if (removedTabIds.has(tabId) || latest?.generation !== myGen) {
+          return true;
+        }
+        return (
+          hasRequestEpoch && reqEpoch < (latest.minValidEpochByFrame.get(frameId) ?? 0)
+        );
+      };
 
       try {
         if (deps.isTabActive) {
@@ -1350,8 +1567,12 @@ export function createBackgroundController(
       }
     },
 
-    async handleVodCancelTab(tabId: number, frameId?: number): Promise<void> {
-      await cancelVodForTab(tabId, frameId);
+    async handleVodCancelTab(
+      tabId: number,
+      frameId?: number,
+      beforeEpoch?: number,
+    ): Promise<void> {
+      await cancelVodForTab(tabId, frameId, beforeEpoch);
     },
 
     async handleStartCapture(tabId: number): Promise<TabStatusResponse> {

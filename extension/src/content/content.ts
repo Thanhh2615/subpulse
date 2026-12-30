@@ -125,6 +125,7 @@ const VOD_LOOKAHEAD_MAX_CONCURRENCY = 2;
     }
   }
   let liveCaptionSeq = 0;
+  let translateReqSeq = 0;
   let liveCaptionHistory: BilingualContextPair[] = [];
 
   function isExtensionContextValid(): boolean {
@@ -184,12 +185,26 @@ const VOD_LOOKAHEAD_MAX_CONCURRENCY = 2;
     items: readonly string[],
     contextLines: readonly string[],
     contextPairs?: readonly BilingualContextPair[],
+    signal?: AbortSignal,
   ): Promise<string[]> {
     const pageContext = publicSettings.autoPageContext
       ? extractPageContextFromDocument(document)
       : null;
+    const requestId = signal ? `tr-${++translateReqSeq}` : undefined;
+    const onAbort =
+      signal && requestId
+        ? () => {
+            if (isExtensionContextValid()) {
+              void safeSendRuntimeMessage({ type: 'TRANSLATE_CANCEL', requestId });
+            }
+          }
+        : null;
+    if (signal && onAbort) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     const msg: RuntimeMessage = {
       type: 'TRANSLATE_BATCH',
+      ...(requestId ? { requestId } : {}),
       items,
       contextLines,
       contextPairs,
@@ -197,8 +212,15 @@ const VOD_LOOKAHEAD_MAX_CONCURRENCY = 2;
       targetLang: publicSettings.targetLang,
       pageContext,
     };
-    const response: unknown = await safeSendRuntimeMessage(msg);
-    if (disposed) {
+    let response: unknown;
+    try {
+      response = await safeSendRuntimeMessage(msg);
+    } finally {
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    }
+    if (disposed || signal?.aborted) {
       return items.map(() => '');
     }
     if (isTranslateSuccessResponse(response) && response.translations) {
@@ -225,7 +247,7 @@ const VOD_LOOKAHEAD_MAX_CONCURRENCY = 2;
       if (signal.aborted || !publicSettings.enabled) {
         return items.map(() => '');
       }
-      return requestBatchTranslation(items, contextLines, contextPairs);
+      return requestBatchTranslation(items, contextLines, contextPairs, signal);
     },
     onCueReady(_idx, result) {
       if (
@@ -335,9 +357,12 @@ const VOD_LOOKAHEAD_MAX_CONCURRENCY = 2;
       });
       return isVodProcessResponse(resp) ? resp : null;
     },
-    cancelVodTab() {
+    cancelVodTab(beforeEpoch) {
       if (isExtensionContextValid()) {
-        void safeSendRuntimeMessage({ type: 'VOD_CANCEL_TAB' });
+        void safeSendRuntimeMessage({
+          type: 'VOD_CANCEL_TAB',
+          ...(beforeEpoch !== undefined ? { beforeEpoch } : {}),
+        });
       }
     },
     onVodCuesUpdated(cues) {

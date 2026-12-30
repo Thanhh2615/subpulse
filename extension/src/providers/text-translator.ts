@@ -49,7 +49,6 @@ const resolvedCompatModels = new Map<string, string>();
 const MAX_COMPAT_CACHE = 16;
 const noThinkingCompatCache = new Map<string, true>();
 const MAX_THINKING_COMPAT_CACHE = 32;
-const OPENAI_REASONING_MODEL_RE = /deepseek|qwen|o[134]|gpt-5|reasoning|r1/i;
 const GEMINI_TEXT_REQUEST_TIMEOUT_MS = 20_000;
 
 export class TranslatorHttpError extends Error {
@@ -711,6 +710,22 @@ export function createOpenAICompatibleTranslator(config: {
     }
   }
 
+  async function postWithReasoningEffortFallback(
+    trimmedBase: string,
+    modelId: string,
+    postFn: (includeReasoningEffort: boolean) => Promise<Response>,
+  ): Promise<Response> {
+    const compatKey = `${trimmedBase}|${modelId}`;
+    const shouldSuppressThinking = !isNoThinkingCached(compatKey);
+    const firstRes = await postFn(shouldSuppressThinking);
+    if (firstRes.status === 400 && shouldSuppressThinking) {
+      void firstRes.body?.cancel?.().catch(() => {});
+      setLruEntry(noThinkingCompatCache, compatKey, true, MAX_THINKING_COMPAT_CACHE);
+      return postFn(false);
+    }
+    return firstRes;
+  }
+
   return {
     async translateBatch(
       items: readonly string[],
@@ -747,12 +762,8 @@ export function createOpenAICompatibleTranslator(config: {
           useIndexedBatch: true,
         });
 
-        const sendCompletion = async (modelId: string): Promise<Response> => {
-          const compatKey = `${trimmedBase}|${modelId}`;
-          const shouldSuppressThinking =
-            OPENAI_REASONING_MODEL_RE.test(modelId) && !isNoThinkingCached(compatKey);
-
-          const postCompletion = (includeReasoningEffort: boolean): Promise<Response> =>
+        const sendCompletion = (modelId: string): Promise<Response> =>
+          postWithReasoningEffortFallback(trimmedBase, modelId, (includeReasoningEffort) =>
             fetchFn(url, {
               method: 'POST',
               headers,
@@ -767,15 +778,8 @@ export function createOpenAICompatibleTranslator(config: {
                 ],
                 ...(includeReasoningEffort ? { reasoning_effort: 'none' } : {}),
               }),
-            });
-
-          const firstRes = await postCompletion(shouldSuppressThinking);
-          if (firstRes.status === 400 && shouldSuppressThinking) {
-            setLruEntry(noThinkingCompatCache, compatKey, true, MAX_THINKING_COMPAT_CACHE);
-            return postCompletion(false);
-          }
-          return firstRes;
-        };
+            }),
+          );
 
         const activeModel = getLruEntry(resolvedCompatModels, cacheKey) ?? configuredModel;
 
@@ -871,12 +875,8 @@ export function createOpenAICompatibleTranslator(config: {
         translationContext: options.translationContext ?? config.translationContext,
       });
 
-      const sendStreamCompletion = async (modelId: string): Promise<Response> => {
-        const compatKey = `${trimmedBase}|${modelId}`;
-        const shouldSuppressThinking =
-          OPENAI_REASONING_MODEL_RE.test(modelId) && !isNoThinkingCached(compatKey);
-
-        const postStream = (includeReasoningEffort: boolean): Promise<Response> =>
+      const sendStreamCompletion = (modelId: string): Promise<Response> =>
+        postWithReasoningEffortFallback(trimmedBase, modelId, (includeReasoningEffort) =>
           fetchFn(url, {
             method: 'POST',
             headers,
@@ -892,16 +892,8 @@ export function createOpenAICompatibleTranslator(config: {
               ],
               ...(includeReasoningEffort ? { reasoning_effort: 'none' } : {}),
             }),
-          });
-
-        const firstRes = await postStream(shouldSuppressThinking);
-        if (firstRes.status === 400 && shouldSuppressThinking) {
-          void firstRes.body?.cancel?.().catch(() => {});
-          setLruEntry(noThinkingCompatCache, compatKey, true, MAX_THINKING_COMPAT_CACHE);
-          return postStream(false);
-        }
-        return firstRes;
-      };
+          }),
+        );
 
       const activeModel = getLruEntry(resolvedCompatModels, cacheKey) ?? configuredModel;
       let res = await sendStreamCompletion(activeModel);

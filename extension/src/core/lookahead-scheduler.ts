@@ -59,6 +59,14 @@ function buildCueKey(cue: SubtitleCue): string {
   return `${cue.startSec}|${cue.text}`;
 }
 
+/** A parallel batch is only worth losing bilingual context when playback has less lead buffer than this. */
+const URGENT_BUFFER_SEC = 4;
+
+interface InFlightRange {
+  readonly startSec: number;
+  readonly endSec: number;
+}
+
 export function createLookaheadScheduler(
   config: LookaheadSchedulerConfig,
 ): LookaheadScheduler {
@@ -68,6 +76,7 @@ export function createLookaheadScheduler(
   let generation = 0;
   const inFlightKeys = new Set<string>();
   const activeControllers = new Set<AbortController>();
+  const inFlightRanges = new Map<AbortController, InFlightRange>();
   let lastPlaybackSec = 0;
   let lookaheadSeconds = config.lookaheadSeconds ?? 30;
   const batchSize = Math.max(1, config.batchSize ?? 8);
@@ -178,7 +187,25 @@ export function createLookaheadScheduler(
       ctrl.abort();
     }
     activeControllers.clear();
+    inFlightRanges.clear();
     inFlightKeys.clear();
+  }
+
+  /**
+   * With dialogue context enabled, a sibling batch only runs in parallel when playback is starving:
+   * no in-flight batch covers the current cue and the next pending cue is closer than the lead buffer.
+   * Otherwise it waits so it can receive the sibling's translated context pairs.
+   */
+  function shouldAllowParallelBatch(pendingFirstStartSec: number): boolean {
+    if (activeControllers.size === 0 || contextSize === 0) {
+      return true;
+    }
+    for (const range of inFlightRanges.values()) {
+      if (range.startSec <= lastPlaybackSec && lastPlaybackSec <= range.endSec) {
+        return false;
+      }
+    }
+    return pendingFirstStartSec < lastPlaybackSec + URGENT_BUFFER_SEC;
   }
 
   function scheduleWindow(fromSec: number, limitCount?: number): void {
@@ -225,6 +252,11 @@ export function createLookaheadScheduler(
     }
 
     const firstIndex = pendingCues[0]?.index ?? 0;
+    const firstPendingCue = cues[firstIndex];
+    if (firstPendingCue && !shouldAllowParallelBatch(firstPendingCue.startSec)) {
+      return;
+    }
+    const lastPendingCue = cues[pendingCues[pendingCues.length - 1]?.index ?? firstIndex];
     const contextLines: string[] = [];
     const contextPairs: BilingualContextPair[] = [];
     for (let c = Math.max(0, firstIndex - contextSize); c < firstIndex; c += 1) {
@@ -249,9 +281,16 @@ export function createLookaheadScheduler(
     const batchGen = generation;
     const controller = new AbortController();
     activeControllers.add(controller);
+    if (firstPendingCue && lastPendingCue) {
+      inFlightRanges.set(controller, {
+        startSec: firstPendingCue.startSec,
+        endSec: lastPendingCue.endSec,
+      });
+    }
 
     const handleFailure = (err: unknown): void => {
       activeControllers.delete(controller);
+      inFlightRanges.delete(controller);
       if (batchGen === generation) {
         for (const key of pendingKeys) {
           inFlightKeys.delete(key);
@@ -272,6 +311,7 @@ export function createLookaheadScheduler(
         .translateBatch(items, contextLines, controller.signal, contextPairs)
         .then((results) => {
           activeControllers.delete(controller);
+          inFlightRanges.delete(controller);
           if (batchGen === generation) {
             for (const key of pendingKeys) {
               inFlightKeys.delete(key);

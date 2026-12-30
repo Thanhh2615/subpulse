@@ -470,7 +470,7 @@ describe('createLiveStreamTranslator', () => {
       calls.push({ items, options, deferred });
       return deferred.promise;
     });
-    const { live, events } = createHarness({ translateBatch });
+    const { live, events } = createHarness({ translateBatch }, { contextWindowSize: 0 });
 
     live.commitFinal('Cached phrase', 100, null);
     calls[0]?.deferred.resolve(['VI:en:Cached phrase']);
@@ -541,7 +541,7 @@ describe('createLiveStreamTranslator', () => {
       }
       return Promise.resolve(items.map((item) => `VI:${item}`));
     });
-    const { live, events } = createHarness({ translateBatch });
+    const { live, events } = createHarness({ translateBatch }, { contextWindowSize: 0 });
 
     live.commitFinal('Cached phrase', 100, null);
     await flushMicrotasks();
@@ -631,5 +631,59 @@ describe('createLiveStreamTranslator', () => {
     expect(events).toEqual([]);
     expect(translateBatch).toHaveBeenCalledTimes(1);
     expect(live.getPendingInterimText()).toBe('');
+  });
+
+  it('scopes sessionCache by preceding context line when contextWindowSize > 0 and keeps context-free hits when 0', async () => {
+    const calls: string[] = [];
+    const translateBatch = vi.fn(async (items: readonly string[]) => {
+      const text = items[0] ?? '';
+      calls.push(text);
+      return [`VI:${calls.length}:${text}`];
+    });
+    const { live, events } = createHarness(
+      { translateBatch },
+      { sourceLang: 'ja', targetLang: 'vi', contextWindowSize: 4 },
+    );
+
+    live.commitFinal('兄さん行くよ', 100, null);
+    await flushMicrotasks();
+    live.commitFinal('大丈夫？', 100, null);
+    await flushMicrotasks();
+
+    live.commitFinal('お父さん落ち着いて', 100, null);
+    await flushMicrotasks();
+    live.commitFinal('大丈夫？', 100, null);
+    await flushMicrotasks();
+
+    expect(calls).toEqual(['兄さん行くよ', '大丈夫？', 'お父さん落ち着いて', '大丈夫？']);
+    expect(finals(events).map((e) => e.translatedText)).toEqual([
+      'VI:1:兄さん行くよ',
+      'VI:2:大丈夫？',
+      'VI:3:お父さん落ち着いて',
+      'VI:4:大丈夫？',
+    ]);
+
+    const zeroCalls: string[] = [];
+    const zeroHarness = createHarness(
+      {
+        translateBatch: vi.fn(async (items: readonly string[]) => {
+          const text = items[0] ?? '';
+          zeroCalls.push(text);
+          return [`Z:${zeroCalls.length}:${text}`];
+        }),
+      },
+      { sourceLang: 'ja', targetLang: 'vi', contextWindowSize: 0 },
+    );
+    zeroHarness.live.commitFinal('Line one', 100, null);
+    await flushMicrotasks();
+    zeroHarness.live.commitFinal('大丈夫？', 100, null);
+    await flushMicrotasks();
+    zeroHarness.live.commitFinal('Line two', 100, null);
+    await flushMicrotasks();
+    zeroHarness.live.commitFinal('大丈夫？', 100, null);
+    await flushMicrotasks();
+
+    expect(zeroCalls).toEqual(['Line one', '大丈夫？', 'Line two']);
+    expect(finals(zeroHarness.events)[3]?.translatedText).toBe('Z:2:大丈夫？');
   });
 });

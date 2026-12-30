@@ -291,6 +291,7 @@ const controller = createBackgroundController({
     settings,
     contextPairs,
     pageContext,
+    signal,
   ) {
     const translator = createTextTranslator(settings, { pageContext });
     return translator.translateBatch(items, {
@@ -298,6 +299,7 @@ const controller = createBackgroundController({
       targetLang,
       contextLines,
       contextPairs,
+      signal,
     });
   },
   vodHeaderRules,
@@ -324,7 +326,7 @@ const controller = createBackgroundController({
       error: '[SubPulse:Background] Offscreen VOD document returned no response',
     };
   },
-  async cancelOffscreenVodTab(tabId) {
+  async cancelOffscreenVodTab(tabId, scope) {
     if (!(await hasOffscreenDocument())) {
       return;
     }
@@ -332,6 +334,8 @@ const controller = createBackgroundController({
       .sendMessage({
         type: 'OFFSCREEN_VOD_CANCEL',
         tabId,
+        ...(scope?.frameId !== undefined ? { frameId: scope.frameId } : {}),
+        ...(scope?.beforeEpoch !== undefined ? { beforeEpoch: scope.beforeEpoch } : {}),
       } satisfies RuntimeMessage)
       .catch(() => {});
   },
@@ -449,10 +453,15 @@ chrome.runtime.onMessage.addListener((rawMessage: unknown, sender, sendResponse)
     case 'TRANSLATE_BATCH': {
       const tabCtx = sender.tab?.title ? { title: sender.tab.title } : null;
       void controller
-        .handleTranslateBatch(rawMessage, sender.tab?.id, tabCtx)
+        .handleTranslateBatch(rawMessage, sender.tab?.id, tabCtx, sender.frameId)
         .then((resp) => sendResponse(resp));
       return true;
     }
+
+    case 'TRANSLATE_CANCEL':
+      controller.handleTranslateCancel(rawMessage.requestId, sender.tab?.id, sender.frameId);
+      sendResponse({ ok: true });
+      return false;
 
     case 'VOD_PROCESS_WINDOW': {
       const senderTabId = sender.tab?.id;
@@ -485,7 +494,11 @@ chrome.runtime.onMessage.addListener((rawMessage: unknown, sender, sendResponse)
 
     case 'VOD_CANCEL_TAB':
       if (sender.tab?.id !== undefined) {
-        void controller.handleVodCancelTab(sender.tab.id, sender.frameId);
+        void controller.handleVodCancelTab(
+          sender.tab.id,
+          sender.frameId,
+          rawMessage.beforeEpoch,
+        );
       }
       sendResponse({ ok: true });
       return false;

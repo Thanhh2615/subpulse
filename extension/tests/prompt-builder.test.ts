@@ -3,6 +3,7 @@ import {
   PROMPT_PRESETS,
   buildAudioVadTranslationPrompt,
   buildLiveAudioSystemPrompt,
+  buildLiveTextTranslationPrompt,
   buildTextTranslationPrompt,
   buildWhisperHintPrompt,
   estimatePromptTokens,
@@ -397,5 +398,46 @@ describe('prompt-builder engine', () => {
     });
     expect(vadAutoPrompt.systemPrompt).toContain('(the spoken language)');
     expect(vadAutoPrompt.userPrompt).toContain('from the spoken language into Vietnamese (vi) JSON');
+  });
+
+  it('adds static KV-cache-safe dialogue continuity rules without overriding custom preset style', () => {
+    const batchPrompt = buildTextTranslationPrompt({
+      sourceLang: 'ja',
+      targetLang: 'vi',
+      items: ['待って', '何？'],
+      contextPairs: [{ original: '行くよ', translated: 'Anh đi đây' }],
+      translationContext: {
+        promptPreset: 'custom',
+        customSystemPrompt: 'Xưng hô anh - em.',
+        glossaryText: '',
+        autoPageContext: false,
+        contextWindowSize: 4,
+      },
+      useIndexedBatch: true,
+    });
+
+    expect(batchPrompt.systemPrompt).toContain('Treat numbered lines as consecutive dialogue turns');
+    expect(batchPrompt.systemPrompt).toContain('infer omitted subjects');
+    expect(batchPrompt.systemPrompt).toContain('keep speaker pronouns consistent');
+    expect(batchPrompt.systemPrompt).not.toContain('Style: Cinematic screen dialogue');
+    expect(batchPrompt.userPrompt).not.toContain('Treat numbered lines as consecutive dialogue turns');
+
+    const livePrompt = buildLiveTextTranslationPrompt({
+      sourceLang: 'ja',
+      targetLang: 'vi',
+      text: '大丈夫？',
+      contextPairs: [{ original: '行くよ', translated: 'Anh đi đây' }],
+      translationContext: {
+        promptPreset: 'custom',
+        customSystemPrompt: 'Xưng hô anh - em.',
+        glossaryText: '',
+        autoPageContext: false,
+        contextWindowSize: 4,
+      },
+    });
+    expect(livePrompt.systemPrompt).toContain('Infer omitted subjects');
+    expect(livePrompt.systemPrompt).toContain('keep speaker pronouns consistent');
+    expect(livePrompt.systemPrompt).not.toContain('Style: Cinematic screen dialogue');
+    expect(batchPrompt.estimatedTokens).toBeLessThanOrEqual(220);
   });
 });

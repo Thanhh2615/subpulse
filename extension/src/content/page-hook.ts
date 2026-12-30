@@ -1,3 +1,5 @@
+import { normalizeVideoNavigationKey } from '../shared/navigation-key';
+
 // MAIN world passive subtitle response observer (non-blocking, zero mutation)
 (() => {
   const FLAG = '__subpulsePageHookInstalled';
@@ -185,18 +187,7 @@
     }
   }
 
-  function normalizeNavigationKey(rawHref: string): string {
-    try {
-      const parsed = new URL(rawHref);
-      parsed.hash = '';
-      if (parsed.searchParams.has('v')) {
-        parsed.searchParams.delete('t');
-      }
-      return parsed.href;
-    } catch {
-      return rawHref;
-    }
-  }
+  const normalizeNavigationKey = normalizeVideoNavigationKey;
 
   let lastKnownNavKey = normalizeNavigationKey(lastKnownHref);
 

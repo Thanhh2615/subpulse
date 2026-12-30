@@ -52,12 +52,17 @@ export interface VodOffscreenRunnerDeps {
   readonly nowMs?: () => number;
 }
 
+export interface VodCancelScope {
+  readonly frameId?: number;
+  readonly beforeEpoch?: number;
+}
+
 export interface VodOffscreenRunner {
   processWindow(
     request: VodProcessWindowRequest,
     settings: SubPulseSettings,
   ): Promise<VodProcessWindowResponse>;
-  cancelTab(tabId: number): void;
+  cancelTab(tabId: number, scope?: VodCancelScope): void;
   dispose(): void;
 }
 
@@ -102,6 +107,8 @@ interface PendingDecode {
 
 interface ActiveTabJob {
   readonly jobId: string;
+  readonly frameId: number;
+  readonly epoch: number;
   readonly sttController: AbortController;
   cancelled: boolean;
 }
@@ -332,13 +339,32 @@ export function createVodOffscreenRunner(deps: VodOffscreenRunnerDeps): VodOffsc
     return sliceFallbackPcm(fullPcm, source, jobId);
   }
 
-  function cancelTab(tabId: number): void {
+  function cancelTab(tabId: number, scope?: VodCancelScope): void {
     const jobs = activeTabJobs.get(tabId);
     if (!jobs || jobs.size === 0) {
       return;
     }
-    activeTabJobs.delete(tabId);
-    for (const active of jobs.values()) {
+    const hasEpochScope =
+      typeof scope?.beforeEpoch === 'number' && Number.isFinite(scope.beforeEpoch);
+    const toCancel: ActiveTabJob[] = [];
+    if (!hasEpochScope) {
+      toCancel.push(...jobs.values());
+      activeTabJobs.delete(tabId);
+    } else {
+      const targetBeforeEpoch = scope.beforeEpoch ?? 0;
+      const targetFrameId = scope.frameId;
+      for (const [key, active] of Array.from(jobs.entries())) {
+        const frameMatch = targetFrameId === undefined || active.frameId === targetFrameId;
+        if (frameMatch && active.epoch < targetBeforeEpoch) {
+          jobs.delete(key);
+          toCancel.push(active);
+        }
+      }
+      if (jobs.size === 0) {
+        activeTabJobs.delete(tabId);
+      }
+    }
+    for (const active of toCancel) {
       active.cancelled = true;
       active.sttController.abort();
       const pending = pendingDecodes.get(active.jobId);
@@ -377,8 +403,15 @@ export function createVodOffscreenRunner(deps: VodOffscreenRunnerDeps): VodOffsc
         };
       }
       const sttController = new AbortController();
+      const frameId = request.frameId ?? 0;
+      const epoch =
+        typeof request.epoch === 'number' && Number.isFinite(request.epoch)
+          ? request.epoch
+          : 0;
       const job: ActiveTabJob = {
         jobId: workerJobId,
+        frameId,
+        epoch,
         sttController,
         cancelled: false,
       };

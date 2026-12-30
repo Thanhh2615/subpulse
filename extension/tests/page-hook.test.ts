@@ -1026,4 +1026,25 @@ describe('page-hook', () => {
       ),
     ).toBe(true);
   });
+
+  it('ignores non-YouTube pure timestamp ?t= updates while resetting on non-timestamp ?t= values', async () => {
+    await installPageHook();
+    const startHref = window.location.href;
+    history.replaceState({}, '', '/watch/42');
+    const baselineNavs = getSubpulseMessages().filter((m) => m.type === 'VIDEO_NAVIGATION').length;
+
+    history.replaceState({}, '', '/watch/42?t=300');
+    history.replaceState({}, '', '/watch/42?t=1m30s');
+    expect(
+      getSubpulseMessages().filter((m) => m.type === 'VIDEO_NAVIGATION').length,
+    ).toBe(baselineNavs);
+
+    history.replaceState({}, '', '/watch?t=clipA');
+    history.replaceState({}, '', '/watch?t=clipB');
+    expect(
+      getSubpulseMessages().filter((m) => m.type === 'VIDEO_NAVIGATION').length,
+    ).toBe(baselineNavs + 2);
+
+    history.replaceState({}, '', startHref);
+  });
 });

@@ -232,6 +232,11 @@ describe('content script Stage 2B integration', () => {
 
     await vi.waitFor(() => {
       expect(vodCalls).toBeGreaterThanOrEqual(2);
+      expect(translateCalls).toHaveLength(1);
+    });
+    // Buffer-aware gate: VOD two waits for VOD one so it receives the translated context pair
+    pendingTranslations.shift()?.resolve({ ok: true, translations: ['VI:VOD one'] });
+    await vi.waitFor(() => {
       expect(translateCalls).toHaveLength(2);
     });
 
@@ -281,7 +286,7 @@ describe('content script Stage 2B integration', () => {
 
   it('restores single-batch live subtitle concurrency when VOD cues clear via VOD_LOOKAHEAD_BLOCKED', async () => {
     const harness = await setupTwoPendingVodBatches();
-    expect(getHudElements().stableSpan?.textContent).toBe('VOD one');
+    expect(getHudElements().stableSpan?.textContent).toBe('VI:VOD one');
 
     window.dispatchEvent(
       new MessageEvent('message', {
@@ -383,7 +388,7 @@ describe('content script Stage 2B integration', () => {
       ),
     ).toBe(true);
 
-    const domCaptionCalls = harness.pendingTranslations.splice(2, 1);
+    const domCaptionCalls = harness.pendingTranslations.splice(1, 1);
     domCaptionCalls[0]?.resolve({ ok: true, translations: ['VI:DOM soft caption'] });
     await vi.waitFor(() => {
       expect(getHudElements().stableSpan?.textContent).toBe('VI:DOM soft caption');
@@ -442,7 +447,7 @@ describe('content script Stage 2B integration', () => {
           ? msg.items.filter((item): item is string => typeof item === 'string')
           : [];
         translateCalls.push(items);
-        if (translateCalls.length <= 2) {
+        if (translateCalls.length <= 1) {
           return new Promise<{ ok: boolean; translations: string[] }>((resolve) => {
             pendingOld.push({
               items,
@@ -474,19 +479,19 @@ describe('content script Stage 2B integration', () => {
     sendRuntimeMessageToContent({ type: 'HUD_SET_ACTIVE', active: true });
 
     await vi.waitFor(() => {
-      expect(translateCalls).toHaveLength(2);
-      expect(pendingOld).toHaveLength(2);
+      expect(translateCalls).toHaveLength(1);
+      expect(pendingOld).toHaveLength(1);
     });
-    expect(translateCalls.map((items) => items.join(','))).toEqual(['Old one', 'Old two']);
+    expect(translateCalls.map((items) => items.join(','))).toEqual(['Old one']);
 
     video.currentTime = 6;
     video.dispatchEvent(new Event('seeked'));
 
     await vi.waitFor(() => {
-      expect(translateCalls).toHaveLength(3);
+      expect(translateCalls).toHaveLength(2);
       expect(getHudElements().stableSpan?.textContent).toBe('VI:Old two');
     });
-    expect(translateCalls[2]).toEqual(['Old two']);
+    expect(translateCalls[1]).toEqual(['Old two']);
 
     pendingOld[0]?.resolve({ ok: true, translations: ['STALE_ONE'] });
     pendingOld[1]?.resolve({ ok: true, translations: ['STALE_TWO'] });
@@ -1124,7 +1129,7 @@ describe('content script Stage 2B integration', () => {
     });
   });
 
-  it('uses VOD-scoped concurrency 2 for lookahead cues and restores single-batch live subtitle concurrency on timedtext switch', async () => {
+  it('serializes VOD lookahead batches for bilingual context and restores single-batch live subtitle concurrency on timedtext switch', async () => {
     const multiCueVtt = buildSequentialVtt(10);
     const translateCalls: string[][] = [];
     const pendingTranslations: Array<{
@@ -1198,11 +1203,15 @@ describe('content script Stage 2B integration', () => {
 
     await vi.waitFor(() => {
       expect(vodCalls).toBeGreaterThanOrEqual(2);
+      expect(translateCalls).toHaveLength(1);
+    });
+    pendingTranslations.shift()?.resolve({ ok: true, translations: ['VI:VOD one'] });
+    await vi.waitFor(() => {
       expect(translateCalls).toHaveLength(2);
     });
     expect(translateCalls.map((items) => items.join(','))).toEqual(['VOD one', 'VOD two']);
 
-    const vodTranslations = pendingTranslations.splice(0, 2);
+    const vodTranslations = pendingTranslations.splice(0, 1);
     for (const entry of vodTranslations) {
       entry.resolve({ ok: true, translations: entry.items.map((s) => `VI:${s}`) });
     }
@@ -1247,5 +1256,81 @@ describe('content script Stage 2B integration', () => {
     await vi.waitFor(() => {
       expect(getHudElements().toastEl?.textContent ?? '').not.toContain('Lỗi');
     });
+  });
+
+  it('sends TRANSLATE_CANCEL with matching requestId when lookahead-scheduler aborts pre-seek batch', async () => {
+    const sentMessages: Array<Record<string, unknown>> = [];
+    const pendingTranslates: Array<{ requestId?: string; resolve: (v: unknown) => void }> = [];
+    sendMessageHandler = async (msg: unknown) => {
+      if (!isRecord(msg) || typeof msg.type !== 'string') {
+        return null;
+      }
+      sentMessages.push(msg);
+      if (msg.type === 'GET_SETTINGS_SNAPSHOT') {
+        return {
+          settings: createPublicSettings({
+            enabled: true,
+            mode: 'subtitles',
+            lookaheadSeconds: 30,
+            contextWindowSize: 2,
+          }),
+          configuredAudioKey: true,
+        };
+      }
+      if (msg.type === 'TRANSLATE_BATCH') {
+        return new Promise((resolve) => {
+          pendingTranslates.push({
+            requestId: typeof msg.requestId === 'string' ? msg.requestId : undefined,
+            resolve,
+          });
+        });
+      }
+      return { ok: true };
+    };
+
+    const video = document.createElement('video');
+    Object.defineProperty(video, 'duration', { value: 120, configurable: true });
+    Object.defineProperty(video, 'currentTime', {
+      value: 0,
+      writable: true,
+      configurable: true,
+    });
+    document.body.appendChild(video);
+
+    await installContentScript();
+    sendRuntimeMessageToContent({ type: 'HUD_SET_ACTIVE', active: true });
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: {
+          source: 'subpulse-page-hook',
+          type: 'SUBTITLE_PAYLOAD',
+          url: 'https://cdn.example/subs/seek-abort.vtt',
+          contentType: 'text/vtt',
+          body: 'WEBVTT\n\n00:00:00.000 --> 00:00:04.000\nFirst line\n\n00:01:00.000 --> 00:01:04.000\nAfter seek line\n',
+        },
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(pendingTranslates).toHaveLength(1);
+    });
+    const abortedReqId = pendingTranslates[0]?.requestId;
+    expect(typeof abortedReqId).toBe('string');
+
+    video.currentTime = 60;
+    video.dispatchEvent(new Event('seeked'));
+
+    await vi.waitFor(() => {
+      expect(
+        sentMessages.some(
+          (m) => m.type === 'TRANSLATE_CANCEL' && m.requestId === abortedReqId,
+        ),
+      ).toBe(true);
+    });
+    for (const entry of pendingTranslates) {
+      entry.resolve({ ok: true, translations: ['VI:ok'] });
+    }
   });
 });

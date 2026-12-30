@@ -401,28 +401,30 @@ describe('createBackgroundController', () => {
     };
     const fullHit = await controller.handleTranslateBatch({
       type: 'TRANSLATE_BATCH',
-      items: ['Line C', 'Line A'],
-      contextLines: [],
+      items: ['Line A', 'Line C'],
+      contextLines: ['Prev'],
+      contextPairs: [{ original: 'Prev', translated: 'Trước' }],
       sourceLang: 'en',
       targetLang: 'vi',
       pageContext: { title: 'Video Demo' },
     });
-    expect(fullHit).toEqual({ ok: true, translations: ['VI:Line C', 'VI:Line A'] });
+    expect(fullHit).toEqual({ ok: true, translations: ['VI:Line A', 'VI:Line C'] });
     expect(translateSpy).toHaveBeenCalledTimes(1);
 
-    // Partial hit/miss: only missed middle item 'Line B' is translated and spliced in order
+    // Partial hit/miss: cache keys are scoped by preceding line, so Line A (same prev) hits and
+    // only the new following item 'Line B' is translated and spliced in order
     const partial = await controller.handleTranslateBatch({
       type: 'TRANSLATE_BATCH',
-      items: ['Line A', 'Line B', 'Line C'],
-      contextLines: ['Line A'],
-      contextPairs: [{ original: 'Line A', translated: 'VI:Line A' }],
+      items: ['Line A', 'Line B'],
+      contextLines: ['Prev'],
+      contextPairs: [{ original: 'Prev', translated: 'Trước' }],
       sourceLang: 'en',
       targetLang: 'vi',
       pageContext: { title: 'Video Demo' },
     });
     expect(partial).toEqual({
       ok: true,
-      translations: ['VI:Line A', 'VI:Line B', 'VI:Line C'],
+      translations: ['VI:Line A', 'VI:Line B'],
     });
     expect(translateSpy).toHaveBeenCalledTimes(2);
     expect(translateSpy.mock.calls[1]?.[0]).toEqual(['Line B']);
@@ -2076,6 +2078,459 @@ describe('createBackgroundController edge paths', () => {
           statusMessage: 'AudioContext failed',
         },
       },
+    });
+  });
+
+  it('keeps post-seek VOD_PROCESS_WINDOW alive when delayed VOD_CANCEL_TAB(beforeEpoch) arrives after enqueue', async () => {
+    const settings: SubPulseSettings = {
+      ...DEFAULT_SETTINGS,
+      experimentalVodLookahead: true,
+    };
+    let releaseEnsure!: () => void;
+    const ensureGate = new Promise<void>((resolve) => {
+      releaseEnsure = resolve;
+    });
+    const cancelSpy = vi.fn(async () => {});
+    const processSpy = vi.fn(
+      async (): Promise<VodProcessWindowResponse> => ({
+        ok: true,
+        provider: 'deepgram',
+        effectiveStartSec: 300,
+        effectiveEndSec: 305,
+        cues: [{ startSec: 300.5, endSec: 304, text: 'after seek' }],
+      }),
+    );
+    const controller = createBackgroundController(
+      createDeps({
+        loadSettings: async () => settings,
+        ensureOffscreenDocument: () => ensureGate,
+        processOffscreenVodWindow: processSpy,
+        cancelOffscreenVodTab: cancelSpy,
+      }),
+    );
+
+    const postSeekPromise = controller.handleVodProcessWindow(
+      1,
+      0,
+      {
+        ...makeDirectVodRequest('vod-3', 'https://cdn.example/video.mp4'),
+        windowStartSec: 300,
+        windowEndSec: 305,
+        epoch: 1,
+      },
+      true,
+      'https://example.com/watch',
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    await controller.handleVodCancelTab(1, 0, 1);
+    releaseEnsure();
+
+    const resp = await postSeekPromise;
+    expect(resp.ok).toBe(true);
+    expect(resp.cues?.[0]?.text).toBe('after seek');
+    expect(cancelSpy).toHaveBeenCalledWith(1, { frameId: 0, beforeEpoch: 1 });
+  });
+
+  it('rejects late pre-seek VOD_PROCESS_WINDOW whose epoch is below minValidEpochByFrame', async () => {
+    const settings: SubPulseSettings = {
+      ...DEFAULT_SETTINGS,
+      experimentalVodLookahead: true,
+    };
+    const processSpy = vi.fn(
+      async (): Promise<VodProcessWindowResponse> => ({
+        ok: true,
+        provider: 'deepgram',
+        cues: [],
+      }),
+    );
+    const controller = createBackgroundController(
+      createDeps({
+        loadSettings: async () => settings,
+        processOffscreenVodWindow: processSpy,
+        cancelOffscreenVodTab: vi.fn(async () => {}),
+      }),
+    );
+
+    await controller.handleVodCancelTab(1, 0, 2);
+    const staleResp = await controller.handleVodProcessWindow(
+      1,
+      0,
+      {
+        ...makeDirectVodRequest('vod-old', 'https://cdn.example/video.mp4'),
+        windowStartSec: 5,
+        windowEndSec: 10,
+        epoch: 1,
+      },
+      true,
+      'https://example.com/watch',
+    );
+
+    expect(staleResp.ok).toBe(false);
+    expect(staleResp.errorCode).toBe('CANCELLED');
+    expect(processSpy).not.toHaveBeenCalled();
+  });
+
+  it('aborts in-flight translateBatch signal on handleTranslateCancel and skips cache write', async () => {
+    const cache = createMemoryTranslationCache();
+    let capturedSignal: AbortSignal | undefined;
+    let resolveTranslate!: (values: readonly string[]) => void;
+    const translatePromise = new Promise<readonly string[]>((resolve) => {
+      resolveTranslate = resolve;
+    });
+    const controller = createBackgroundController(
+      createDeps({
+        translationCache: cache,
+        translateBatch: vi.fn(async (items, _ctx, _src, _tgt, _s, _p, _pc, signal) => {
+          capturedSignal = signal;
+          const res = await translatePromise;
+          return res.length > 0 ? res : items.map(() => '');
+        }),
+      }),
+    );
+
+    const pending = controller.handleTranslateBatch(
+      {
+        type: 'TRANSLATE_BATCH',
+        requestId: 'tr-1',
+        items: ['Hello before seek'],
+        contextLines: [],
+        sourceLang: 'en',
+        targetLang: 'vi',
+      },
+      11,
+    );
+
+    await vi.waitFor(() => {
+      expect(capturedSignal).toBeDefined();
+    });
+    expect(capturedSignal?.aborted).toBe(false);
+
+    controller.handleTranslateCancel('tr-1', 11);
+    expect(capturedSignal?.aborted).toBe(true);
+
+    resolveTranslate(['Xin chao stale']);
+    const resp = await pending;
+    expect(resp.ok).toBe(false);
+    expect(resp.error).toMatch(/cancel/i);
+    expect(await cache.size()).toBe(0);
+  });
+
+  it('ignores handleTranslateCancel for unknown or settled requestIds and aborts on tab removal', async () => {
+    let capturedSignal: AbortSignal | undefined;
+    let resolveTranslate!: (values: readonly string[]) => void;
+    const controller = createBackgroundController(
+      createDeps({
+        translateBatch: vi.fn(async (_items, _ctx, _src, _tgt, _s, _p, _pc, signal) => {
+          capturedSignal = signal;
+          return new Promise<readonly string[]>((resolve) => {
+            resolveTranslate = resolve;
+          });
+        }),
+      }),
+    );
+
+    expect(() => controller.handleTranslateCancel('missing-id', 12)).not.toThrow();
+
+    const pending = controller.handleTranslateBatch(
+      {
+        type: 'TRANSLATE_BATCH',
+        requestId: 'tr-remove',
+        items: ['Line'],
+        contextLines: [],
+        sourceLang: 'en',
+        targetLang: 'vi',
+      },
+      12,
+    );
+
+    await vi.waitFor(() => {
+      expect(capturedSignal).toBeDefined();
+    });
+    await controller.handleTabRemoved(12);
+    expect(capturedSignal?.aborted).toBe(true);
+
+    resolveTranslate(['Dong']);
+    const resp = await pending;
+    expect(resp.ok).toBe(false);
+    expect(() => controller.handleTranslateCancel('tr-remove', 12)).not.toThrow();
+  });
+
+  it('isolates TRANSLATE_BATCH requestIds across frames so frame 1 cannot abort frame 0', async () => {
+    const signals: Array<{ items: readonly string[]; signal?: AbortSignal }> = [];
+    const resolvers: Array<(v: readonly string[]) => void> = [];
+    const controller = createBackgroundController(
+      createDeps({
+        translateBatch: vi.fn(async (items, _ctx, _src, _tgt, _s, _p, _pc, signal) => {
+          signals.push({ items, signal });
+          return new Promise<readonly string[]>((resolve) => {
+            resolvers.push(resolve);
+          });
+        }),
+      }),
+    );
+
+    const pFrame0 = controller.handleTranslateBatch(
+      {
+        type: 'TRANSLATE_BATCH',
+        requestId: 'tr-1',
+        items: ['Frame 0 line'],
+        contextLines: [],
+        sourceLang: 'en',
+        targetLang: 'vi',
+      },
+      20,
+      null,
+      0,
+    );
+    const pFrame1 = controller.handleTranslateBatch(
+      {
+        type: 'TRANSLATE_BATCH',
+        requestId: 'tr-1',
+        items: ['Frame 1 line'],
+        contextLines: [],
+        sourceLang: 'en',
+        targetLang: 'vi',
+      },
+      20,
+      null,
+      1,
+    );
+
+    await vi.waitFor(() => {
+      expect(signals).toHaveLength(2);
+    });
+    expect(signals[0]?.signal?.aborted).toBe(false);
+    expect(signals[1]?.signal?.aborted).toBe(false);
+
+    controller.handleTranslateCancel('tr-1', 20, 1);
+    expect(signals[1]?.signal?.aborted).toBe(true);
+    expect(signals[0]?.signal?.aborted).toBe(false);
+
+    resolvers[0]?.(['VI:F0']);
+    resolvers[1]?.(['VI:F1']);
+    const [r0, r1] = await Promise.all([pFrame0, pFrame1]);
+    expect(r0).toEqual({ ok: true, translations: ['VI:F0'] });
+    expect(r1.ok).toBe(false);
+  });
+
+  it('clears minValidEpochByFrame on handleFrameRemoved even when another frame is active', async () => {
+    const settings: SubPulseSettings = {
+      ...DEFAULT_SETTINGS,
+      experimentalVodLookahead: true,
+    };
+    const processSpy = vi.fn(
+      async (): Promise<VodProcessWindowResponse> => ({
+        ok: true,
+        provider: 'deepgram',
+        cues: [],
+      }),
+    );
+    let releaseFrame2: (() => void) | undefined;
+    const frame2Gate = new Promise<void>((resolve) => {
+      releaseFrame2 = resolve;
+    });
+    const controller = createBackgroundController(
+      createDeps({
+        loadSettings: async () => settings,
+        processOffscreenVodWindow: vi.fn(async (req) => {
+          if (req.frameId === 2) {
+            await frame2Gate;
+          }
+          return processSpy();
+        }),
+        cancelOffscreenVodTab: vi.fn(async () => {}),
+      }),
+    );
+
+    // Frame 1 advances its epoch to 3; Frame 2 starts an active job
+    await controller.handleVodCancelTab(30, 1, 3);
+    const pFrame2 = controller.handleVodProcessWindow(
+      30,
+      2,
+      { ...makeDirectVodRequest('f2-active', 'https://cdn.example/v.mp4'), epoch: 0 },
+      true,
+      'https://example.com/watch',
+    );
+    await Promise.resolve();
+
+    // Frame 1 is removed while Frame 2 is still in flight
+    await controller.handleFrameRemoved(30, 1);
+
+    // Reloaded Frame 1 starts fresh at epoch 0 and must NOT be rejected
+    const respReloaded = await controller.handleVodProcessWindow(
+      30,
+      1,
+      { ...makeDirectVodRequest('f1-reloaded', 'https://cdn.example/v.mp4'), epoch: 0 },
+      true,
+      'https://example.com/watch',
+    );
+    expect(respReloaded.ok).toBe(true);
+
+    releaseFrame2?.();
+    await pFrame2;
+  });
+
+  it('isolates persistent translation cache keys by preceding context line even when pageTitle is empty', async () => {
+    const cache = createMemoryTranslationCache(100);
+    const settings: SubPulseSettings = {
+      ...DEFAULT_SETTINGS,
+      textTranslator: 'openai-compatible',
+      contextWindowSize: 4,
+      keys: {
+        ...DEFAULT_SETTINGS.keys,
+        openaiCompatibleBaseUrl: 'http://localhost:8080/v1',
+        openaiCompatibleModel: 'test-model',
+      },
+    };
+    const translateBatch = vi.fn(async (items: readonly string[]) =>
+      items.map((item) => `VI#${translateBatch.mock.calls.length}:${item}`),
+    );
+    const controller = createBackgroundController(
+      createDeps({
+        loadSettings: async () => settings,
+        translationCache: cache,
+        translateBatch,
+      }),
+    );
+
+    const first = await controller.handleTranslateBatch(
+      {
+        type: 'TRANSLATE_BATCH',
+        items: ['待って'],
+        contextLines: ['行くよ'],
+        contextPairs: [{ original: '行くよ', translated: 'Anh đi đây' }],
+        sourceLang: 'ja',
+        targetLang: 'vi',
+        pageContext: null,
+      },
+      1,
+      null,
+      0,
+    );
+    const secondDifferentCtx = await controller.handleTranslateBatch(
+      {
+        type: 'TRANSLATE_BATCH',
+        items: ['待って'],
+        contextLines: ['帰りなさい'],
+        contextPairs: [{ original: '帰りなさい', translated: 'Về đi' }],
+        sourceLang: 'ja',
+        targetLang: 'vi',
+        pageContext: null,
+      },
+      1,
+      null,
+      0,
+    );
+    const thirdReplaySameCtx = await controller.handleTranslateBatch(
+      {
+        type: 'TRANSLATE_BATCH',
+        items: ['待って'],
+        contextLines: ['行くよ'],
+        contextPairs: [{ original: '行くよ', translated: 'Anh đi đây' }],
+        sourceLang: 'ja',
+        targetLang: 'vi',
+        pageContext: null,
+      },
+      1,
+      null,
+      0,
+    );
+
+    expect(translateBatch).toHaveBeenCalledTimes(2);
+    expect(first).toEqual({ ok: true, translations: ['VI#1:待って'] });
+    expect(secondDifferentCtx).toEqual({ ok: true, translations: ['VI#2:待って'] });
+    expect(thirdReplaySameCtx).toEqual({ ok: true, translations: ['VI#1:待って'] });
+  });
+
+  describe('partial cache hit context preservation', () => {
+    function createContextHarness(contextWindowSize: number) {
+      const cache = createMemoryTranslationCache(100);
+      const settings: SubPulseSettings = {
+        ...DEFAULT_SETTINGS,
+        textTranslator: 'openai-compatible',
+        contextWindowSize,
+        keys: {
+          ...DEFAULT_SETTINGS.keys,
+          openaiCompatibleBaseUrl: 'http://localhost:8080/v1',
+          openaiCompatibleModel: 'ctx-model',
+        },
+      };
+      const calls: Array<{
+        items: readonly string[];
+        contextLines: readonly string[];
+        contextPairs: readonly { original: string; translated?: string }[] | undefined;
+      }> = [];
+      const translateBatch = vi.fn(
+        async (
+          items: readonly string[],
+          contextLines: readonly string[],
+          _src: string,
+          _tgt: string,
+          _settings: SubPulseSettings,
+          contextPairs?: readonly { original: string; translated?: string }[],
+        ) => {
+          calls.push({ items: [...items], contextLines: [...contextLines], contextPairs });
+          return items.map((item) => `VI:${item}`);
+        },
+      );
+      const controller = createBackgroundController(
+        createDeps({
+          loadSettings: async () => settings,
+          translationCache: cache,
+          translateBatch,
+        }),
+      );
+      const send = (items: string[], ctxLine: string) =>
+        controller.handleTranslateBatch(
+          {
+            type: 'TRANSLATE_BATCH',
+            items,
+            contextLines: [ctxLine],
+            contextPairs: [{ original: ctxLine, translated: `T:${ctxLine}` }],
+            sourceLang: 'ja',
+            targetLang: 'vi',
+            pageContext: null,
+          },
+          1,
+          null,
+          0,
+        );
+      return { calls, translateBatch, send };
+    }
+
+    it('keeps leading cached hits as bilingual context for the missed tail in a single call', async () => {
+      const { calls, translateBatch, send } = createContextHarness(4);
+      await send(['A'], 'P');
+      const resp = await send(['A', 'B', 'C'], 'P');
+
+      expect(resp).toEqual({ ok: true, translations: ['VI:A', 'VI:B', 'VI:C'] });
+      expect(translateBatch).toHaveBeenCalledTimes(2);
+      expect(calls[1]?.items).toEqual(['B', 'C']);
+      expect(calls[1]?.contextPairs?.at(-1)).toEqual({ original: 'A', translated: 'VI:A' });
+      expect(calls[1]?.contextLines.at(-1)).toBe('A');
+    });
+
+    it('keeps interior cached hits as reference context while still issuing exactly one call', async () => {
+      const { calls, translateBatch, send } = createContextHarness(4);
+      await send(['A', 'B'], 'P');
+      const resp = await send(['A', 'B', 'C'], 'Q');
+
+      expect(resp).toEqual({ ok: true, translations: ['VI:A', 'VI:B', 'VI:C'] });
+      expect(translateBatch).toHaveBeenCalledTimes(2);
+      expect(calls[1]?.items).toEqual(['A', 'C']);
+      expect(calls[1]?.contextPairs).toContainEqual({ original: 'B', translated: 'VI:B' });
+    });
+
+    it('sends no cached-hit context when contextWindowSize is 0', async () => {
+      const { calls, send } = createContextHarness(0);
+      await send(['A'], 'P');
+      await send(['A', 'B'], 'P');
+
+      expect(calls[1]?.items).toEqual(['B']);
+      expect(calls[1]?.contextPairs ?? []).toEqual([]);
+      expect(calls[1]?.contextLines).toEqual([]);
     });
   });
 });

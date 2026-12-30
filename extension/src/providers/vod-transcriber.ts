@@ -42,7 +42,7 @@ export interface VodTranscribeWindowResult {
 
 export const MAX_VOD_WAV_BYTES = 1_600_000;
 const MIN_CUE_DURATION_SEC = 0.25;
-const WORD_PAUSE_SPLIT_SEC = 0.55;
+const WORD_PAUSE_SPLIT_SEC = 0.75;
 const MAX_WORDS_PER_CUE = 22;
 const SENTENCE_TERMINATOR_RE = /[.!?。！？]+$/;
 
@@ -291,7 +291,7 @@ async function transcribeWithDeepgram(
     model: 'nova-3',
     smart_format: 'true',
     utterances: 'true',
-    utt_split: '0.55',
+    utt_split: String(WORD_PAUSE_SPLIT_SEC),
   });
   if (input.sourceLang && input.sourceLang !== 'auto') {
     params.set('language', input.sourceLang);

@@ -12,7 +12,7 @@ export interface VodAudioLookaheadDeps {
   readonly processVodWindow: (
     request: VodContentWindowRequest,
   ) => Promise<VodProcessWindowResponse | null>;
-  readonly cancelVodTab?: () => void;
+  readonly cancelVodTab?: (beforeEpoch?: number) => void;
   readonly onVodCuesUpdated: (cues: readonly SubtitleCue[]) => void;
   readonly postPageHookMessage?: (msg: Record<string, unknown>) => void;
   readonly isDocumentVisible?: () => boolean;
@@ -239,6 +239,7 @@ export function createVodAudioLookahead(
   let currentPlaybackSec = 0;
   let coverageOriginSec = 0;
   let generation = 0;
+  let cancelEpoch = 0;
   let jobCounter = 0;
 
   let vodCues: SubtitleCue[] = [];
@@ -247,6 +248,7 @@ export function createVodAudioLookahead(
 
   const hlsManifests = new Map<string, VodHlsManifestMeta>();
   const hlsFailedUrls = new Set<string>();
+  const hlsWindowRetryCounts = new Map<string, number>();
   let hlsVerifiedUrl: string | null = null;
   const directFailedUrls = new Set<string>();
 
@@ -354,18 +356,26 @@ export function createVodAudioLookahead(
 
   function cancelInFlightJobs(options: { readonly requeueMse?: boolean } = {}): void {
     generation += 1;
+    cancelEpoch += 1;
     const hadJobs = clearInFlightJobs(Boolean(options.requeueMse));
     if (hadJobs || isFeatureReady()) {
-      deps.cancelVodTab?.();
+      deps.cancelVodTab?.(cancelEpoch);
     }
   }
 
-  function resetVideoState(notifyClear = false): void {
+  function resetVideoState(notifyClear = false, unscopedCancel = false): void {
     const hadCues = vodCues.length > 0;
     generation += 1;
+    if (!unscopedCancel) {
+      cancelEpoch += 1;
+    }
     const hadJobs = clearInFlightJobs(false);
     if (hadJobs || isFeatureReady() || lastPostedTapEnabled) {
-      deps.cancelVodTab?.();
+      if (unscopedCancel) {
+        deps.cancelVodTab?.();
+      } else {
+        deps.cancelVodTab?.(cancelEpoch);
+      }
     }
     vodCues = [];
     coveredIntervals = [];
@@ -373,6 +383,7 @@ export function createVodAudioLookahead(
     coverageOriginSec = currentPlaybackSec;
     hlsManifests.clear();
     hlsFailedUrls.clear();
+    hlsWindowRetryCounts.clear();
     hlsVerifiedUrl = null;
     directFailedUrls.clear();
     coveredMseKeys.clear();
@@ -546,7 +557,7 @@ export function createVodAudioLookahead(
     const claim = [win.startSec, win.endSec] as const;
     inFlightJobs.set(jobId, { kind, url, mseSegment: null });
     claimedIntervals.set(jobId, claim);
-    void runUrlWindow(kind, url, win.startSec, win.endSec, gen, jobId);
+    void runUrlWindow(kind, url, win.startSec, win.endSec, gen, cancelEpoch, jobId);
   }
 
   async function runUrlWindow(
@@ -555,15 +566,18 @@ export function createVodAudioLookahead(
     windowStartSec: number,
     windowEndSec: number,
     gen: number,
+    reqEpoch: number,
     jobId: string,
   ): Promise<void> {
     let suppressReschedule = false;
+    let cancelledRetryPending = false;
     try {
       const resp = await deps.processVodWindow({
         jobId,
         windowStartSec,
         windowEndSec,
         sourceLang,
+        epoch: reqEpoch,
         source: {
           kind,
           url,
@@ -581,6 +595,7 @@ export function createVodAudioLookahead(
         resetTransientCooldownOnSuccess(false);
         if (kind === 'hls') {
           hlsFailedUrls.delete(url);
+          hlsWindowRetryCounts.delete(`${windowStartSec}|${windowEndSec}`);
           hlsVerifiedUrl = url;
           mseQueue.length = 0;
           mseQueueDirty = false;
@@ -595,6 +610,7 @@ export function createVodAudioLookahead(
       const code = resp?.errorCode;
       if (code === 'CANCELLED') {
         suppressReschedule = true;
+        cancelledRetryPending = true;
         return;
       }
       if (code === 'DRM_BLOCKED') {
@@ -620,6 +636,13 @@ export function createVodAudioLookahead(
             hlsFailedUrls.add(url);
             syncPageHookTap();
           } else if (hlsVerifiedUrl === url) {
+            const retryKey = `${windowStartSec}|${windowEndSec}`;
+            if (code === 'FETCH_BLOCKED' && (hlsWindowRetryCounts.get(retryKey) ?? 0) < 1) {
+              hlsWindowRetryCounts.set(retryKey, 1);
+              handleTransientError(resp?.retryAfterMs);
+              return;
+            }
+            hlsWindowRetryCounts.delete(retryKey);
             coveredIntervals = mergeIntervalList(coveredIntervals, windowStartSec, windowEndSec);
           } else {
             let hasSiblingSameUrl = false;
@@ -651,6 +674,15 @@ export function createVodAudioLookahead(
         claimedIntervals.delete(jobId);
         if (!suppressReschedule) {
           scheduleNextWork();
+        } else if (
+          cancelledRetryPending &&
+          !disposed &&
+          isActiveAndEligible() &&
+          inFlightJobs.size === 0 &&
+          !sttPermanentlyBlocked &&
+          backoffTimer === null
+        ) {
+          scheduleBackoffWakeup(Math.max(1000, retryNotBeforeMs - nowFn()));
         }
       }
     }
@@ -660,23 +692,26 @@ export function createVodAudioLookahead(
     const jobId = `vod-mse-${++jobCounter}`;
     inFlightMseKeys.add(seg.key);
     inFlightJobs.set(jobId, { kind: 'mse-segment', url: null, mseSegment: seg });
-    void runMseSegmentSlice(seg, gen, jobId);
+    void runMseSegmentSlice(seg, gen, cancelEpoch, jobId);
   }
 
   async function runMseSegmentSlice(
     seg: PendingMseSegment,
     gen: number,
+    reqEpoch: number,
     jobId: string,
   ): Promise<void> {
     const sliceStartSec = roundSec(seg.startSec + seg.sliceOffsetSec);
     const sliceEndSec = roundSec(Math.min(seg.endSec, sliceStartSec + SUBSEQUENT_WINDOW_SEC));
     let suppressReschedule = false;
+    let cancelledRetryPending = false;
     try {
       const resp = await deps.processVodWindow({
         jobId,
         windowStartSec: sliceStartSec,
         windowEndSec: sliceEndSec,
         sourceLang,
+        epoch: reqEpoch,
         source: {
           kind: 'mse-segment',
           mimeType: seg.mimeType,
@@ -727,6 +762,7 @@ export function createVodAudioLookahead(
       if (code === 'CANCELLED') {
         enqueueMseCandidateFront(seg);
         suppressReschedule = true;
+        cancelledRetryPending = true;
         return;
       }
       if (code === 'DRM_BLOCKED') {
@@ -763,6 +799,15 @@ export function createVodAudioLookahead(
         inFlightMseKeys.delete(seg.key);
         if (!suppressReschedule) {
           scheduleNextWork();
+        } else if (
+          cancelledRetryPending &&
+          !disposed &&
+          isActiveAndEligible() &&
+          inFlightJobs.size === 0 &&
+          !sttPermanentlyBlocked &&
+          backoffTimer === null
+        ) {
+          scheduleBackoffWakeup(Math.max(1000, retryNotBeforeMs - nowFn()));
         }
       }
     }
@@ -1108,7 +1153,7 @@ export function createVodAudioLookahead(
 
     dispose(): void {
       disposed = true;
-      resetVideoState();
+      resetVideoState(false, true);
       if (lastPostedTapEnabled === true) {
         lastPostedTapEnabled = false;
         postHook({
