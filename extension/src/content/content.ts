@@ -86,6 +86,7 @@ class SchedulerRetryError extends Error {
 const NATIVE_CC_HIDE_STYLE_ID = 'subpulse-native-cc-hide';
 const NATIVE_CC_HIDE_CSS =
   '.ytp-caption-window-container { opacity: 0 !important; pointer-events: none !important; }';
+const VOD_LOOKAHEAD_MAX_CONCURRENCY = 2;
 
 (() => {
   const CONTENT_FLAG = '__subpulseContentInstalled';
@@ -253,6 +254,24 @@ const NATIVE_CC_HIDE_CSS =
     },
   });
 
+  function syncSchedulerConfig(): void {
+    scheduler.updateConfig({
+      lookaheadSeconds: publicSettings.lookaheadSeconds,
+      contextSize: publicSettings.contextWindowSize,
+      maxConcurrency: hasVodLookaheadCues
+        ? VOD_LOOKAHEAD_MAX_CONCURRENCY
+        : null,
+    });
+  }
+
+  function setVodLookaheadCuesActive(active: boolean): void {
+    if (hasVodLookaheadCues === active) {
+      return;
+    }
+    hasVodLookaheadCues = active;
+    syncSchedulerConfig();
+  }
+
   function renderSoftCue(
     originalText: string,
     translatedText: string,
@@ -327,13 +346,13 @@ const NATIVE_CC_HIDE_CSS =
       }
       if (cues.length === 0) {
         if (hasVodLookaheadCues) {
-          hasVodLookaheadCues = false;
+          setVodLookaheadCuesActive(false);
           scheduler.setCues([]);
           clearHudSubtitle();
         }
         return;
       }
-      hasVodLookaheadCues = true;
+      setVodLookaheadCuesActive(true);
       lastRenderedSoftKey = '';
       const nowSec = observer.getCurrentTime();
       scheduler.mergeCues(cues, nowSec);
@@ -361,15 +380,18 @@ const NATIVE_CC_HIDE_CSS =
     if (prev.enabled && !publicSettings.enabled) {
       clearHudSubtitle();
     }
-    scheduler.updateConfig({
-      lookaheadSeconds: publicSettings.lookaheadSeconds,
-      contextSize: publicSettings.contextWindowSize,
-    });
+    const disableVodLookahead =
+      prev.experimentalVodLookahead &&
+      !publicSettings.experimentalVodLookahead &&
+      !hasSubtitles;
+    if (disableVodLookahead) {
+      hasVodLookaheadCues = false;
+    }
+    syncSchedulerConfig();
     if (shouldInvalidateTranslationCache(prev, publicSettings)) {
       scheduler.clearTranslations();
     }
-    if (prev.experimentalVodLookahead && !publicSettings.experimentalVodLookahead && !hasSubtitles) {
-      hasVodLookaheadCues = false;
+    if (disableVodLookahead) {
       scheduler.setCues([]);
       clearHudSubtitle();
     }
@@ -428,6 +450,9 @@ const NATIVE_CC_HIDE_CSS =
   const observer = createMediaObserver({
     onStateChange(report) {
       hasSubtitles = report.hasSubtitles;
+      if (hasSubtitles) {
+        setVodLookaheadCuesActive(false);
+      }
       vodLookahead.onSoftSubtitlesChanged(hasSubtitles);
       syncNativeCaptionVisibility();
       const pageContext = publicSettings.autoPageContext
@@ -444,7 +469,7 @@ const NATIVE_CC_HIDE_CSS =
       hasFullTimedTextCues = cues.length > 0;
       hasSubtitles = cues.length > 0;
       if (hasSubtitles) {
-        hasVodLookaheadCues = false;
+        setVodLookaheadCuesActive(false);
       }
       vodLookahead.onSoftSubtitlesChanged(hasSubtitles);
       syncNativeCaptionVisibility();
@@ -509,7 +534,7 @@ const NATIVE_CC_HIDE_CSS =
     onNavigationReset() {
       hasFullTimedTextCues = false;
       hasSubtitles = false;
-      hasVodLookaheadCues = false;
+      setVodLookaheadCuesActive(false);
       isAdPlaying = false;
       liveCaptionSeq += 1;
       liveCaptionHistory = [];

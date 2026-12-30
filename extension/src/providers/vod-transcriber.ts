@@ -1,8 +1,30 @@
 import type { SubPulseSettings, SubtitleCue } from '../shared/types';
 import type { FetchLike } from './types';
+import { parseRetryAfterMs } from './text-translator';
 import { isLikelyHallucination } from './whisper-vad';
 
 export type VodTranscriberProvider = 'deepgram' | 'groq' | 'openai';
+
+export class VodTranscribeError extends Error {
+  readonly provider: VodTranscriberProvider;
+  readonly status: number;
+  readonly retryAfterMs?: number;
+
+  constructor(
+    provider: VodTranscriberProvider,
+    status: number,
+    message: string,
+    retryAfterMs?: number,
+  ) {
+    super(message);
+    this.name = 'VodTranscribeError';
+    this.provider = provider;
+    this.status = status;
+    if (retryAfterMs !== undefined) {
+      this.retryAfterMs = retryAfterMs;
+    }
+  }
+}
 
 export interface VodTranscribeWindowInput {
   readonly wavBytes: Uint8Array;
@@ -254,6 +276,13 @@ export function parseWhisperVodCues(
   return cues;
 }
 
+function extractRetryAfterMs(res: Response): number | undefined {
+  if (res.status !== 429 && res.status !== 503) {
+    return undefined;
+  }
+  return parseRetryAfterMs(res.headers.get('retry-after'));
+}
+
 async function transcribeWithDeepgram(
   input: VodTranscribeWindowInput,
   fetchFn: FetchLike,
@@ -261,7 +290,6 @@ async function transcribeWithDeepgram(
   const params = new URLSearchParams({
     model: 'nova-3',
     smart_format: 'true',
-    punctuate: 'true',
     utterances: 'true',
     utt_split: '0.55',
   });
@@ -283,7 +311,12 @@ async function transcribeWithDeepgram(
   });
 
   if (!res.ok) {
-    throw new Error(`[SubPulse:VodTranscriber] Deepgram HTTP ${res.status}`);
+    throw new VodTranscribeError(
+      'deepgram',
+      res.status,
+      `[SubPulse:VodTranscriber] Deepgram HTTP ${res.status}`,
+      extractRetryAfterMs(res),
+    );
   }
   const data: unknown = await res.json();
   return parseDeepgramVodCues(data, input.windowStartSec);
@@ -326,7 +359,12 @@ async function transcribeWithWhisper(
   });
 
   if (!res.ok) {
-    throw new Error(`[SubPulse:VodTranscriber] ${provider} Whisper HTTP ${res.status}`);
+    throw new VodTranscribeError(
+      provider,
+      res.status,
+      `[SubPulse:VodTranscriber] ${provider} Whisper HTTP ${res.status}`,
+      extractRetryAfterMs(res),
+    );
   }
   const data: unknown = await res.json();
   return parseWhisperVodCues(data, input.windowStartSec);

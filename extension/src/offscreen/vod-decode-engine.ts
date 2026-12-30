@@ -29,14 +29,18 @@ import {
   downmixChannelsToMono,
   resampleMonoFloatToInt16,
 } from './vod-pcm-resample';
+import { createByteBoundedLru } from './vod-pcm-cache';
 
 export { MAX_MSE_INIT_BYTES, MAX_MSE_SEGMENT_BYTES, MAX_VOD_SLICE_SEC };
 export const MAX_NON_RANGE_200_BYTES = 2 * 1024 * 1024;
 export const MAX_HLS_SEGMENT_BYTES = 16 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
 const MAX_CACHED_URL_INPUTS = 2;
-const URL_SOURCE_MAX_CACHE_BYTES = 8 * 1024 * 1024;
+const URL_SOURCE_MAX_CACHE_BYTES = 16 * 1024 * 1024;
 const MSE_TIMESTAMP_REFINE_TOLERANCE_SEC = 2;
+const MAX_MSE_FULL_DECODE_SEC = 60;
+const MAX_MSE_PCM_CACHE_ENTRIES = 2;
+const MAX_MSE_PCM_CACHE_BYTES = 8 * 1024 * 1024;
 
 const DIRECT_VOD_FORMATS: InputFormat[] = [
   MP4,
@@ -250,6 +254,10 @@ export function hasBlockedHlsEncryption(manifestText: string): boolean {
   return false;
 }
 
+function isTransientHttpStatus(status: number): boolean {
+  return status === 408 || status === 425 || status === 429 || status >= 500;
+}
+
 export function vodUrlRetryDelay(previousAttempts: number, error: unknown): number | null {
   if (previousAttempts > 1) {
     return null;
@@ -261,8 +269,12 @@ export function vodUrlRetryDelay(previousAttempts: number, error: unknown): numb
     if (error.name === 'AbortError' || error.name === 'InputDisposedError') {
       return null;
     }
-    if (/\b4\d\d\b/.test(error.message)) {
-      return null;
+    const statusMatch = /\bhttp\s*(4\d\d)\b/i.exec(error.message);
+    if (statusMatch) {
+      const status = Number(statusMatch[1]);
+      if (!isTransientHttpStatus(status)) {
+        return null;
+      }
     }
   }
   return 0.4;
@@ -511,6 +523,10 @@ export function createVodUrlFetchFn(options: VodUrlFetchOptions): typeof fetch {
       }
       if (!res.ok) {
         await res.body?.cancel().catch(() => {});
+        const transientStatus = isTransientHttpStatus(res.status);
+        if (transientStatus) {
+          throw new Error(`Media HTTP ${res.status}`);
+        }
         throw new VodDecodeError('FETCH_BLOCKED', `Media HTTP ${res.status}`);
       }
 
@@ -666,6 +682,8 @@ async function pickLowestBandwidthAudioTrack(
 
 function wrapMediabunnyInput(input: Input, preferLowestBitrate = false): VodInputLike {
   let cachedTrack: InputAudioTrack | null = null;
+  let cachedTrackPromise: Promise<InputAudioTrack | null> | null = null;
+  let trackResolved = false;
   return {
     get disposed() {
       return input.disposed;
@@ -674,7 +692,17 @@ function wrapMediabunnyInput(input: Input, preferLowestBitrate = false): VodInpu
       // Mediabunny Input tracks disposed internally via dispose()
     },
     async getPrimaryAudioTrack(): Promise<VodAudioTrackLike | null> {
-      cachedTrack = await pickLowestBandwidthAudioTrack(input, preferLowestBitrate);
+      if (!cachedTrack && !trackResolved) {
+        if (!cachedTrackPromise) {
+          cachedTrackPromise = pickLowestBandwidthAudioTrack(input, preferLowestBitrate);
+        }
+        try {
+          cachedTrack = await cachedTrackPromise;
+          trackResolved = true;
+        } finally {
+          cachedTrackPromise = null;
+        }
+      }
       if (!cachedTrack) {
         return null;
       }
@@ -727,6 +755,19 @@ function classifyDecodeError(err: unknown, aborted: boolean): {
   if (/drm|encrypt|cenc|sinf|pssh|protected|ext-x-key/i.test(msg)) {
     return { code: 'DRM_BLOCKED', message: msg };
   }
+  const statusMatch = /\bhttp\s*(\d{3})\b/i.exec(msg);
+  if (statusMatch) {
+    const status = Number(statusMatch[1]);
+    if (isTransientHttpStatus(status)) {
+      return { code: 'TRANSCRIBE_FAILED', message: msg };
+    }
+    if (status >= 400) {
+      return { code: 'FETCH_BLOCKED', message: msg };
+    }
+  }
+  if (/timeout|timed out/i.test(msg)) {
+    return { code: 'TRANSCRIBE_FAILED', message: msg };
+  }
   if (/http\s*[45]\d\d|fetch|network|cors|range|failed to load/i.test(msg)) {
     return { code: 'FETCH_BLOCKED', message: msg };
   }
@@ -736,7 +777,16 @@ function classifyDecodeError(err: unknown, aborted: boolean): {
 interface CachedUrlInputEntry {
   readonly key: string;
   readonly input: VodInputLike;
-  readonly activeSignals: Set<AbortSignal>;
+  readonly abortController: AbortController;
+}
+
+interface CachedMsePcmEntry {
+  readonly key: string;
+  readonly pcm16k: Int16Array;
+  readonly firstSampleTs: number;
+  readonly baseTrackTs: number;
+  readonly alignedToTimeline: boolean;
+  readonly truncated: boolean;
 }
 
 function extractPageOrigin(pageUrl?: string): string {
@@ -762,6 +812,10 @@ export function createVodDecodeEngine(deps: VodDecodeEngineDeps = {}): VodDecode
     { readonly controller: AbortController; readonly cacheKey: string | null }
   >();
   const urlCache = new Map<string, CachedUrlInputEntry>();
+  const msePcmCache = createByteBoundedLru<CachedMsePcmEntry>({
+    maxEntries: MAX_MSE_PCM_CACHE_ENTRIES,
+    maxBytes: MAX_MSE_PCM_CACHE_BYTES,
+  });
 
   const defaultCreateUrlInput = (
     url: string,
@@ -773,7 +827,7 @@ export function createVodDecodeEngine(deps: VodDecodeEngineDeps = {}): VodDecode
       fetchFn,
       getRetryDelay,
       maxCacheSize: URL_SOURCE_MAX_CACHE_BYTES,
-      parallelism: 2,
+      parallelism: 4,
       handleUnhandledError: () => {},
     });
     const formats = sourceKind === 'hls' ? HLS_VOD_FORMATS : DIRECT_VOD_FORMATS;
@@ -806,6 +860,11 @@ export function createVodDecodeEngine(deps: VodDecodeEngineDeps = {}): VodDecode
     }
     urlCache.delete(cacheKey);
     try {
+      entry.abortController.abort();
+    } catch {
+      // Ignore abort errors
+    }
+    try {
       entry.input.dispose();
     } catch {
       // Ignore dispose errors
@@ -828,14 +887,12 @@ export function createVodDecodeEngine(deps: VodDecodeEngineDeps = {}): VodDecode
 
   function getOrCreateUrlEntry(
     source: Extract<VodSourceDescriptor, { readonly kind: 'direct-url' | 'hls' }>,
-    signal: AbortSignal,
   ): CachedUrlInputEntry {
     const key = buildUrlCacheKey(source);
     const existing = urlCache.get(key);
     if (existing && !existing.input.disposed) {
       urlCache.delete(key);
       urlCache.set(key, existing);
-      existing.activeSignals.add(signal);
       return existing;
     }
     if (existing) {
@@ -843,19 +900,12 @@ export function createVodDecodeEngine(deps: VodDecodeEngineDeps = {}): VodDecode
     }
     evictIdleCacheEntriesToCap();
 
-    const activeSignals = new Set<AbortSignal>([signal]);
+    const abortController = new AbortController();
     const fetchFn = createVodUrlFetchFn({
       sourceKind: source.kind,
       rootUrl: source.url,
       pageUrl: source.pageUrl,
-      getActiveSignal: () => {
-        for (const s of activeSignals) {
-          if (!s.aborted) {
-            return s;
-          }
-        }
-        return activeSignals.values().next().value ?? null;
-      },
+      getActiveSignal: () => abortController.signal,
       baseFetch: deps.fetchImpl,
     });
     const createdInput = createUrlInput
@@ -864,10 +914,73 @@ export function createVodDecodeEngine(deps: VodDecodeEngineDeps = {}): VodDecode
     const initializedEntry: CachedUrlInputEntry = {
       key,
       input: createdInput,
-      activeSignals,
+      abortController,
     };
     urlCache.set(key, initializedEntry);
     return initializedEntry;
+  }
+
+  function hasCachedSliceCoverage(entry: CachedMsePcmEntry, sliceOffsetSec: number): boolean {
+    if (!entry.truncated) {
+      return true;
+    }
+    const iterStartTs = entry.baseTrackTs + sliceOffsetSec;
+    const rawStartSample = Math.round(
+      (iterStartTs - entry.firstSampleTs) * VOD_TARGET_SAMPLE_RATE,
+    );
+    return rawStartSample < entry.pcm16k.length;
+  }
+
+  function buildMseSliceFromCached(
+    entry: CachedMsePcmEntry,
+    sliceOffsetSec: number,
+    startSec: number,
+    jobId: string,
+  ): Extract<VodDecodeWorkerResult, { readonly ok: true }> {
+    const maxSliceSamples = MAX_VOD_SLICE_SEC * VOD_TARGET_SAMPLE_RATE;
+    const iterStartTs = entry.baseTrackTs + sliceOffsetSec;
+    const rawStartSample = Math.round(
+      (iterStartTs - entry.firstSampleTs) * VOD_TARGET_SAMPLE_RATE,
+    );
+    const startSample = Math.max(0, rawStartSample);
+    if (startSample >= entry.pcm16k.length) {
+      const emptyStart = roundSec(startSec + sliceOffsetSec);
+      return {
+        ok: true,
+        jobId,
+        pcm16k: new Int16Array(0),
+        sampleRate: VOD_TARGET_SAMPLE_RATE,
+        effectiveStartSec: emptyStart,
+        effectiveEndSec: emptyStart,
+      };
+    }
+
+    const endSample = Math.min(entry.pcm16k.length, startSample + maxSliceSamples);
+    const slice = entry.pcm16k.slice(startSample, endSample);
+    const sliceDurSec = slice.length / VOD_TARGET_SAMPLE_RATE;
+    const effectiveStartTs = entry.firstSampleTs + startSample / VOD_TARGET_SAMPLE_RATE;
+    const effectiveStartSec = entry.alignedToTimeline
+      ? roundSec(effectiveStartTs)
+      : roundSec(startSec + Math.max(0, effectiveStartTs - entry.baseTrackTs));
+    const effectiveEndSec = roundSec(effectiveStartSec + sliceDurSec);
+    let nextSliceOffsetSec: number | undefined;
+    if (endSample < entry.pcm16k.length) {
+      const nextSampleTs = entry.firstSampleTs + endSample / VOD_TARGET_SAMPLE_RATE;
+      nextSliceOffsetSec = roundSec(
+        Math.max(sliceOffsetSec + sliceDurSec, nextSampleTs - entry.baseTrackTs),
+      );
+    } else if (entry.truncated) {
+      nextSliceOffsetSec = roundSec(sliceOffsetSec + sliceDurSec);
+    }
+    return {
+      ok: true,
+      jobId,
+      pcm16k: slice,
+      sampleRate: VOD_TARGET_SAMPLE_RATE,
+      effectiveStartSec,
+      effectiveEndSec,
+      ...(nextSliceOffsetSec !== undefined ? { nextSliceOffsetSec } : {}),
+    };
   }
 
   async function extractResampledSamples(options: {
@@ -962,11 +1075,26 @@ export function createVodDecodeEngine(deps: VodDecodeEngineDeps = {}): VodDecode
       activeJobs.set(req.jobId, { controller, cacheKey });
 
       let singleUseInput: VodInputLike | null = null;
-      let cachedEntry: CachedUrlInputEntry | null = null;
 
       try {
         if (req.source.kind === 'mse-segment') {
           const mse = req.source;
+          const sliceOffsetSec = Math.max(0, mse.sliceOffsetSec ?? 0);
+          const mseCacheKey =
+            typeof mse.segmentKey === 'string' && mse.segmentKey.trim().length > 0
+              ? mse.segmentKey
+              : null;
+          let sliceOnlyFromCachedTail = false;
+          if (mseCacheKey !== null) {
+            const cached = msePcmCache.get(mseCacheKey);
+            if (cached) {
+              if (hasCachedSliceCoverage(cached, sliceOffsetSec)) {
+                return buildMseSliceFromCached(cached, sliceOffsetSec, mse.startSec, req.jobId);
+              }
+              sliceOnlyFromCachedTail = true;
+            }
+          }
+
           const initBytes =
             mse.initBase64.trim().length === 0
               ? new Uint8Array(0)
@@ -995,15 +1123,34 @@ export function createVodDecodeEngine(deps: VodDecodeEngineDeps = {}): VodDecode
           }
 
           const baseTrackTs = (await audioTrack.getFirstTimestampOrNull()) ?? 0;
-          const sliceOffsetSec = Math.max(0, mse.sliceOffsetSec ?? 0);
-          const iterStartSec = baseTrackTs + sliceOffsetSec;
+          const shouldCacheFull = mseCacheKey !== null && !sliceOnlyFromCachedTail;
+          const iterStartSec = shouldCacheFull ? baseTrackTs : baseTrackTs + sliceOffsetSec;
           const extracted = await extractResampledSamples({
             input: singleUseInput,
             signal: controller.signal,
             startSec: iterStartSec,
             endSec: undefined,
-            maxSliceDurationSec: MAX_VOD_SLICE_SEC,
+            maxSliceDurationSec: shouldCacheFull ? MAX_MSE_FULL_DECODE_SEC : MAX_VOD_SLICE_SEC,
           });
+
+          if (shouldCacheFull && mseCacheKey !== null) {
+            const firstSampleTs =
+              extracted.firstSampleTs !== null ? extracted.firstSampleTs : baseTrackTs;
+            const singleSliceSamples = MAX_VOD_SLICE_SEC * VOD_TARGET_SAMPLE_RATE;
+            if (extracted.pcm16k.length > singleSliceSamples) {
+              const fullEntry: CachedMsePcmEntry = {
+                key: mseCacheKey,
+                pcm16k: extracted.pcm16k,
+                firstSampleTs,
+                baseTrackTs,
+                alignedToTimeline:
+                  Math.abs(baseTrackTs - mse.startSec) <= MSE_TIMESTAMP_REFINE_TOLERANCE_SEC,
+                truncated: extracted.nextSampleTs !== null,
+              };
+              msePcmCache.set(mseCacheKey, fullEntry, fullEntry.pcm16k.byteLength);
+              return buildMseSliceFromCached(fullEntry, sliceOffsetSec, mse.startSec, req.jobId);
+            }
+          }
 
           const decodedDurSec = extracted.pcm16k.length / VOD_TARGET_SAMPLE_RATE;
           const alignedToTimeline =
@@ -1037,8 +1184,7 @@ export function createVodDecodeEngine(deps: VodDecodeEngineDeps = {}): VodDecode
           Math.max(startSec + 0.5, req.windowEndSec),
           startSec + MAX_VOD_SLICE_SEC,
         );
-        const entry = getOrCreateUrlEntry(req.source, controller.signal);
-        cachedEntry = entry;
+        const entry = getOrCreateUrlEntry(req.source);
         const audioTrack = await entry.input.getPrimaryAudioTrack();
         if (controller.signal.aborted) {
           throw new VodDecodeError('CANCELLED', 'VOD decode cancelled');
@@ -1079,7 +1225,11 @@ export function createVodDecodeEngine(deps: VodDecodeEngineDeps = {}): VodDecode
         };
       } catch (err: unknown) {
         const classified = classifyDecodeError(err, controller.signal.aborted);
-        if (cacheKey && !isCacheKeyInUse(cacheKey, req.jobId)) {
+        if (
+          cacheKey &&
+          classified.code !== 'CANCELLED' &&
+          !isCacheKeyInUse(cacheKey, req.jobId)
+        ) {
           evictCacheKey(cacheKey);
         }
         return {
@@ -1090,7 +1240,6 @@ export function createVodDecodeEngine(deps: VodDecodeEngineDeps = {}): VodDecode
         };
       } finally {
         activeJobs.delete(req.jobId);
-        cachedEntry?.activeSignals.delete(controller.signal);
         if (singleUseInput) {
           try {
             singleUseInput.dispose();
@@ -1130,6 +1279,7 @@ export function createVodDecodeEngine(deps: VodDecodeEngineDeps = {}): VodDecode
       for (const key of Array.from(urlCache.keys())) {
         evictCacheKey(key);
       }
+      msePcmCache.clear();
     },
   };
 }

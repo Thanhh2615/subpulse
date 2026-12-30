@@ -37,6 +37,7 @@ export interface LookaheadScheduler {
   updateConfig(partial: {
     readonly lookaheadSeconds?: number;
     readonly contextSize?: number;
+    readonly maxConcurrency?: number | null;
   }): void;
   updatePlaybackTime(currentTimeSec: number): ActiveCueResult | null;
   onSeek(targetSec: number): ActiveCueResult | null;
@@ -54,19 +55,28 @@ function extractRetryAfterMs(err: unknown): number | undefined {
   return raw;
 }
 
+function buildCueKey(cue: SubtitleCue): string {
+  return `${cue.startSec}|${cue.text}`;
+}
+
 export function createLookaheadScheduler(
   config: LookaheadSchedulerConfig,
 ): LookaheadScheduler {
   let cues: SubtitleCue[] = [];
-  let translations = new Map<number, string>();
-  let inFlightIndices = new Set<number>();
+  let cueKeys: string[] = [];
+  let translations = new Map<string, string>();
   let generation = 0;
-  let activeControllers = new Set<AbortController>();
+  const inFlightKeys = new Set<string>();
+  const activeControllers = new Set<AbortController>();
   let lastPlaybackSec = 0;
   let lookaheadSeconds = config.lookaheadSeconds ?? 30;
   const batchSize = Math.max(1, config.batchSize ?? 8);
   const maxBatchChars = Math.max(1, config.maxBatchChars ?? 2500);
   let contextSize = Math.max(0, Math.min(8, Math.round(config.contextSize ?? 2)));
+  let maxConcurrencyOverride: number | undefined =
+    typeof config.maxConcurrency === 'number' && Number.isFinite(config.maxConcurrency)
+      ? Math.max(1, Math.round(config.maxConcurrency))
+      : undefined;
   const seekPriorityCount = Math.max(1, config.seekPriorityCount ?? 5);
   const baseBackoffMs = Math.max(250, config.baseErrorBackoffMs ?? 3000);
   const nowFn = config.nowMs ?? (() => Date.now());
@@ -75,12 +85,19 @@ export function createLookaheadScheduler(
   let disposed = false;
 
   function getEffectiveConcurrency(): number {
-    return Math.max(1, Math.round(config.maxConcurrency ?? (contextSize === 0 ? 2 : 1)));
+    return maxConcurrencyOverride ?? (contextSize === 0 ? 2 : 1);
   }
 
   function resetErrorBackoff(): void {
     consecutiveErrors = 0;
     retryNotBeforeMs = 0;
+  }
+
+  function recordSiblingSuccess(): void {
+    consecutiveErrors = 0;
+    if (nowFn() >= retryNotBeforeMs) {
+      retryNotBeforeMs = 0;
+    }
   }
 
   function findCueIndexAt(timeSec: number): number {
@@ -145,7 +162,7 @@ export function createLookaheadScheduler(
     if (!cue) {
       return null;
     }
-    const translated = translations.get(cueIndex);
+    const translated = translations.get(cueKeys[cueIndex] ?? buildCueKey(cue));
     const isTranslated = typeof translated === 'string';
     return {
       cueIndex,
@@ -161,7 +178,7 @@ export function createLookaheadScheduler(
       ctrl.abort();
     }
     activeControllers.clear();
-    inFlightIndices.clear();
+    inFlightKeys.clear();
   }
 
   function scheduleWindow(fromSec: number, limitCount?: number): void {
@@ -176,7 +193,8 @@ export function createLookaheadScheduler(
     }
     const startIdx = findFirstIndexAtOrAfter(fromSec);
     const horizonSec = fromSec + lookaheadSeconds;
-    const pendingIndices: number[] = [];
+    const pendingCues: Array<{ readonly index: number; readonly key: string; readonly text: string }> = [];
+    const pendingKeySet = new Set<string>();
     let accumulatedChars = 0;
 
     for (let i = startIdx; i < cues.length; i += 1) {
@@ -184,37 +202,36 @@ export function createLookaheadScheduler(
       if (!cue) {
         continue;
       }
-      if (cue.startSec > horizonSec && (!limitCount || pendingIndices.length >= limitCount)) {
+      if (cue.startSec > horizonSec && (!limitCount || pendingCues.length >= limitCount)) {
         break;
       }
-      if (translations.has(i) || inFlightIndices.has(i)) {
+      const key = cueKeys[i] ?? buildCueKey(cue);
+      if (translations.has(key) || inFlightKeys.has(key) || pendingKeySet.has(key)) {
         continue;
       }
-      if (
-        pendingIndices.length > 0 &&
-        accumulatedChars + cue.text.length > maxBatchChars
-      ) {
+      if (pendingCues.length > 0 && accumulatedChars + cue.text.length > maxBatchChars) {
         break;
       }
-      pendingIndices.push(i);
+      pendingCues.push({ index: i, key, text: cue.text });
+      pendingKeySet.add(key);
       accumulatedChars += cue.text.length;
-      if (pendingIndices.length >= (limitCount ?? batchSize)) {
+      if (pendingCues.length >= (limitCount ?? batchSize)) {
         break;
       }
     }
 
-    if (pendingIndices.length === 0) {
+    if (pendingCues.length === 0) {
       return;
     }
 
-    const firstIndex = pendingIndices[0] ?? 0;
+    const firstIndex = pendingCues[0]?.index ?? 0;
     const contextLines: string[] = [];
     const contextPairs: BilingualContextPair[] = [];
     for (let c = Math.max(0, firstIndex - contextSize); c < firstIndex; c += 1) {
       const ctxCue = cues[c];
       if (ctxCue) {
         contextLines.push(ctxCue.text);
-        const cachedTranslation = translations.get(c);
+        const cachedTranslation = translations.get(cueKeys[c] ?? buildCueKey(ctxCue));
         contextPairs.push(
           cachedTranslation
             ? { original: ctxCue.text, translated: cachedTranslation }
@@ -223,13 +240,10 @@ export function createLookaheadScheduler(
       }
     }
 
-    const items: string[] = [];
-    for (const idx of pendingIndices) {
-      const cue = cues[idx];
-      if (cue) {
-        items.push(cue.text);
-        inFlightIndices.add(idx);
-      }
+    const pendingKeys = pendingCues.map((entry) => entry.key);
+    const items = pendingCues.map((entry) => entry.text);
+    for (const key of pendingKeys) {
+      inFlightKeys.add(key);
     }
 
     const batchGen = generation;
@@ -239,8 +253,8 @@ export function createLookaheadScheduler(
     const handleFailure = (err: unknown): void => {
       activeControllers.delete(controller);
       if (batchGen === generation) {
-        for (const idx of pendingIndices) {
-          inFlightIndices.delete(idx);
+        for (const key of pendingKeys) {
+          inFlightKeys.delete(key);
         }
       }
       if (!disposed && !controller.signal.aborted && batchGen === generation) {
@@ -259,32 +273,33 @@ export function createLookaheadScheduler(
         .then((results) => {
           activeControllers.delete(controller);
           if (batchGen === generation) {
-            for (const idx of pendingIndices) {
-              inFlightIndices.delete(idx);
+            for (const key of pendingKeys) {
+              inFlightKeys.delete(key);
             }
           }
           if (disposed || batchGen !== generation || controller.signal.aborted) {
             return;
           }
           let newlyTranslatedCount = 0;
-          for (let offset = 0; offset < pendingIndices.length; offset += 1) {
-            const idx = pendingIndices[offset];
-            if (idx === undefined) {
+          for (let offset = 0; offset < pendingCues.length; offset += 1) {
+            const key = pendingKeys[offset];
+            if (key === undefined) {
               continue;
             }
             const translated = results[offset];
             if (typeof translated === 'string' && translated.length > 0) {
-              translations.set(idx, translated);
+              translations.set(key, translated);
               newlyTranslatedCount += 1;
             }
           }
 
           if (newlyTranslatedCount > 0) {
-            resetErrorBackoff();
+            recordSiblingSuccess();
           }
 
           const currentIdx = findCueIndexAt(lastPlaybackSec);
-          if (currentIdx !== -1 && pendingIndices.includes(currentIdx)) {
+          const currentCue = currentIdx !== -1 ? cues[currentIdx] : undefined;
+          if (currentIdx !== -1 && currentCue && pendingKeys.includes(cueKeys[currentIdx] ?? buildCueKey(currentCue))) {
             const snap = buildSnapshot(currentIdx);
             if (snap) {
               config.onCueReady?.(currentIdx, snap);
@@ -319,6 +334,7 @@ export function createLookaheadScheduler(
       abortAllInFlight();
       resetErrorBackoff();
       cues = [];
+      cueKeys = [];
       translations = new Map();
       return;
     }
@@ -326,9 +342,13 @@ export function createLookaheadScheduler(
     const preserved = new Map<string, string>();
     for (let i = 0; i < cues.length; i += 1) {
       const oldCue = cues[i];
-      const tr = translations.get(i);
-      if (oldCue && tr) {
-        preserved.set(`${oldCue.startSec}|${oldCue.endSec}|${oldCue.text}`, tr);
+      if (!oldCue) {
+        continue;
+      }
+      const key = cueKeys[i] ?? buildCueKey(oldCue);
+      const tr = translations.get(key);
+      if (tr) {
+        preserved.set(key, tr);
       }
     }
 
@@ -336,15 +356,17 @@ export function createLookaheadScheduler(
     abortAllInFlight();
     resetErrorBackoff();
     cues = [...nextCues];
+    cueKeys = nextCues.map((cue) => buildCueKey(cue));
     translations = new Map();
     for (let i = 0; i < cues.length; i += 1) {
       const nextCue = cues[i];
       if (!nextCue) {
         continue;
       }
-      const hit = preserved.get(`${nextCue.startSec}|${nextCue.endSec}|${nextCue.text}`);
+      const key = cueKeys[i] ?? buildCueKey(nextCue);
+      const hit = preserved.get(key);
       if (hit) {
-        translations.set(i, hit);
+        translations.set(key, hit);
       }
     }
     scheduleWindow(lastPlaybackSec);
@@ -366,26 +388,16 @@ export function createLookaheadScheduler(
         setCuesInternal(nextCues, currentTimeSec);
         return;
       }
-      let isStrictPrefixExtension = true;
-      let anyEndSecChanged = false;
-      for (let i = 0; i < cues.length; i += 1) {
-        const cur = cues[i];
-        const inc = nextCues[i];
-        if (!cur || !inc || cur.startSec !== inc.startSec || cur.text !== inc.text) {
-          isStrictPrefixExtension = false;
-          break;
-        }
-        if (cur.endSec !== inc.endSec) {
-          anyEndSecChanged = true;
-        }
-      }
-      if (!isStrictPrefixExtension) {
+      const nextKeyList = nextCues.map((cue) => buildCueKey(cue));
+      const nextKeys = new Set(nextKeyList);
+      const preservesAllExisting =
+        cueKeys.length === cues.length && cueKeys.every((key) => nextKeys.has(key));
+      if (!preservesAllExisting) {
         setCuesInternal(nextCues, currentTimeSec);
         return;
       }
-      if (nextCues.length > cues.length || anyEndSecChanged) {
-        cues = [...nextCues];
-      }
+      cues = [...nextCues];
+      cueKeys = nextKeyList;
       scheduleWindow(lastPlaybackSec);
     },
 
@@ -403,12 +415,28 @@ export function createLookaheadScheduler(
     updateConfig(partial: {
       readonly lookaheadSeconds?: number;
       readonly contextSize?: number;
+      readonly maxConcurrency?: number | null;
     }): void {
+      if (disposed) {
+        return;
+      }
+      const prevEffective = getEffectiveConcurrency();
       if (typeof partial.lookaheadSeconds === 'number' && Number.isFinite(partial.lookaheadSeconds)) {
         lookaheadSeconds = Math.max(5, Math.min(120, partial.lookaheadSeconds));
       }
       if (typeof partial.contextSize === 'number' && Number.isFinite(partial.contextSize)) {
         contextSize = Math.max(0, Math.min(8, Math.round(partial.contextSize)));
+      }
+      if (partial.maxConcurrency === null) {
+        maxConcurrencyOverride = undefined;
+      } else if (
+        typeof partial.maxConcurrency === 'number' &&
+        Number.isFinite(partial.maxConcurrency)
+      ) {
+        maxConcurrencyOverride = Math.max(1, Math.round(partial.maxConcurrency));
+      }
+      if (getEffectiveConcurrency() > prevEffective) {
+        scheduleWindow(lastPlaybackSec);
       }
     },
 

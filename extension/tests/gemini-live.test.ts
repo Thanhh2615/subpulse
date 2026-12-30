@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { clearGeminiThinkingCache, getGeminiThinkingConfig } from '../src/providers/gemini-thinking';
 import { createGeminiLiveAdapter } from '../src/providers/gemini-live';
 import type { ProviderEvent, WebSocketLike } from '../src/providers/types';
 
@@ -34,7 +35,87 @@ function createFakeWs(): {
   };
 }
 
+type FakeWs = ReturnType<typeof createFakeWs>;
+type LiveScriptStep = readonly [code: number, reason: string] | 'ready';
+
+const TEXT_MODALITY_REJECTION_1007 = [
+  1007,
+  'The requested combination of response modalities (TEXT) is not supported by the model.',
+] as const;
+
+interface LiveSetupPayload {
+  readonly setup: {
+    readonly model?: string;
+    readonly generationConfig: {
+      readonly responseModalities: string[];
+      readonly maxOutputTokens?: number;
+      readonly thinkingConfig?: {
+        readonly thinkingBudget?: number;
+        readonly thinkingLevel?: string;
+      };
+    };
+    readonly outputAudioTranscription?: unknown;
+    readonly realtimeInputConfig?: unknown;
+    readonly contextWindowCompression?: unknown;
+    readonly sessionResumption?: unknown;
+    readonly inputAudioTranscription?: unknown;
+  };
+}
+
+function getLiveSetupAt(sockets: readonly FakeWs[], index: number): LiveSetupPayload['setup'] {
+  const fake = sockets[index];
+  if (!fake) {
+    throw new Error(`Expected scripted Live socket at index ${index}`);
+  }
+  return (JSON.parse(String(fake.sent[0])) as LiveSetupPayload).setup;
+}
+
+function createScriptedLiveAdapter(options: {
+  readonly model: string;
+  readonly script: readonly LiveScriptStep[];
+}) {
+  const sockets = options.script.map(() => createFakeWs());
+  const events: ProviderEvent[] = [];
+  let callCount = 0;
+
+  const adapter = createGeminiLiveAdapter({
+    apiKey: 'gm-live-key',
+    model: options.model,
+    sourceLang: 'en',
+    targetLang: 'vi',
+    wsFactory: () => {
+      const index = callCount;
+      callCount += 1;
+      const fake = sockets[index];
+      if (!fake) {
+        throw new Error(`Unexpected Live socket attempt ${callCount}`);
+      }
+      queueMicrotask(() => {
+        fake.emitOpen();
+        const step = options.script[index];
+        if (step === 'ready' || step === undefined) {
+          fake.emitMessage(JSON.stringify({ setupComplete: {} }));
+        } else {
+          fake.emitClose(step[0], step[1]);
+        }
+      });
+      return fake.ws;
+    },
+  });
+
+  return {
+    adapter,
+    sockets,
+    events,
+    getCallCount: () => callCount,
+  };
+}
+
 describe('createGeminiLiveAdapter', () => {
+  beforeEach(() => {
+    clearGeminiThinkingCache();
+  });
+
   afterEach(() => {
     vi.useRealTimers();
   });
@@ -305,6 +386,195 @@ describe('createGeminiLiveAdapter', () => {
     expect(setup1.setup.generationConfig.responseModalities).toEqual(['TEXT']);
     expect(setup2.setup.generationConfig.responseModalities).toEqual(['AUDIO']);
     expect(setup2.setup.outputAudioTranscription).toEqual({});
+    expect(events.some((e) => e.kind === 'error')).toBe(false);
+    adapter.close();
+  });
+
+  it('retries with AUDIO on 1007 modality rejection without dropping advanced setup fields', async () => {
+    const { adapter, sockets, events, getCallCount } = createScriptedLiveAdapter({
+      model: 'gemini-3.1-flash-live-preview',
+      script: [TEXT_MODALITY_REJECTION_1007, 'ready'],
+    });
+
+    await adapter.connect({ onEvent: (e) => events.push(e) });
+
+    expect(getCallCount()).toBe(2);
+    const setup2 = getLiveSetupAt(sockets, 1);
+    expect(setup2.generationConfig.responseModalities).toEqual(['AUDIO']);
+    expect(setup2.generationConfig.thinkingConfig).toEqual({ thinkingBudget: 0 });
+    expect(setup2.outputAudioTranscription).toEqual({});
+    expect(setup2.realtimeInputConfig).toBeDefined();
+    expect(setup2.contextWindowCompression).toBeDefined();
+    expect(setup2.sessionResumption).toBeDefined();
+    expect(setup2.inputAudioTranscription).toEqual({});
+    expect(events.some((e) => e.kind === 'error')).toBe(false);
+    expect(events.some((e) => e.kind === 'status' && e.telemetryMode === 'LIVE')).toBe(true);
+    adapter.close();
+  });
+
+  it('falls through thinkingLevel minimal and low before dropping thinkingConfig after generic level rejections, preserving AUDIO and advanced setup', async () => {
+    const { adapter, sockets, events, getCallCount } = createScriptedLiveAdapter({
+      model: 'gemini-3.8-live',
+      script: [
+        TEXT_MODALITY_REJECTION_1007,
+        [1007, 'Thinking budget is not supported for this model. Use thinking level instead.'],
+        [1007, 'Thinking level is not supported for this model.'],
+        [1007, 'Thinking level LOW is not supported for this model.'],
+        'ready',
+      ],
+    });
+
+    await adapter.connect({ onEvent: (e) => events.push(e) });
+
+    expect(getCallCount()).toBe(5);
+    const setupAt = (index: number) => getLiveSetupAt(sockets, index);
+    expect(setupAt(1).generationConfig.responseModalities).toEqual(['AUDIO']);
+    expect(setupAt(1).generationConfig.thinkingConfig).toEqual({ thinkingBudget: 0 });
+    expect(setupAt(2).generationConfig.responseModalities).toEqual(['AUDIO']);
+    expect(setupAt(2).generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'minimal' });
+    expect(setupAt(3).generationConfig.responseModalities).toEqual(['AUDIO']);
+    expect(setupAt(3).generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'low' });
+    expect(setupAt(4).generationConfig.responseModalities).toEqual(['AUDIO']);
+    expect(setupAt(4).generationConfig.thinkingConfig).toBeUndefined();
+    expect(setupAt(4).outputAudioTranscription).toEqual({});
+    expect(setupAt(4).realtimeInputConfig).toBeDefined();
+    expect(events.some((e) => e.kind === 'error')).toBe(false);
+    expect(events.some((e) => e.kind === 'status' && e.telemetryMode === 'LIVE')).toBe(true);
+    adapter.close();
+  });
+
+  it('falls back to thinkingLevel low for gemini-3.8-live-extended-thinking after minimal is rejected', async () => {
+    const { adapter, sockets, events, getCallCount } = createScriptedLiveAdapter({
+      model: 'gemini-3.8-live-extended-thinking',
+      script: [
+        TEXT_MODALITY_REJECTION_1007,
+        [1007, 'Thinking level must be specified for this model.'],
+        [
+          1007,
+          'Thinking level MINIMAL is not supported for this model. Please retry with other thinking level.',
+        ],
+        'ready',
+      ],
+    });
+
+    await adapter.connect({ onEvent: (e) => events.push(e) });
+
+    expect(getCallCount()).toBe(4);
+    const setupAt = (index: number) => getLiveSetupAt(sockets, index);
+    expect(setupAt(1).generationConfig.thinkingConfig).toEqual({ thinkingBudget: 0 });
+    expect(setupAt(2).generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'minimal' });
+    expect(setupAt(3).generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'low' });
+    expect(setupAt(3).generationConfig.responseModalities).toEqual(['AUDIO']);
+    expect(setupAt(3).outputAudioTranscription).toEqual({});
+    expect(setupAt(3).realtimeInputConfig).toBeDefined();
+    expect(events.some((e) => e.kind === 'error')).toBe(false);
+    expect(events.some((e) => e.kind === 'status' && e.telemetryMode === 'LIVE')).toBe(true);
+    adapter.close();
+  });
+
+  it('omits thinkingConfig after low thinking level is rejected', async () => {
+    const { adapter, sockets, events, getCallCount } = createScriptedLiveAdapter({
+      model: 'gemini-3.8-live-extended-thinking',
+      script: [
+        TEXT_MODALITY_REJECTION_1007,
+        [1007, 'Thinking level must be specified for this model.'],
+        [
+          1007,
+          'Thinking level MINIMAL is not supported for this model. Please retry with other thinking level.',
+        ],
+        [1007, 'Thinking level LOW is not supported for this model.'],
+        'ready',
+      ],
+    });
+
+    await adapter.connect({ onEvent: (e) => events.push(e) });
+
+    expect(getCallCount()).toBe(5);
+    const setups = sockets.map((_, index) => getLiveSetupAt(sockets, index));
+    expect(setups.map((setup) => setup.generationConfig.thinkingConfig)).toEqual([
+      { thinkingBudget: 0 },
+      { thinkingBudget: 0 },
+      { thinkingLevel: 'minimal' },
+      { thinkingLevel: 'low' },
+      undefined,
+    ]);
+    expect(setups[4]?.generationConfig.responseModalities).toEqual(['AUDIO']);
+    expect(setups[4]?.generationConfig.thinkingConfig).toBeUndefined();
+    expect(setups[4]?.outputAudioTranscription).toEqual({});
+    expect(setups[4]?.realtimeInputConfig).toBeDefined();
+    expect(events.some((e) => e.kind === 'error')).toBe(false);
+    expect(events.some((e) => e.kind === 'status' && e.telemetryMode === 'LIVE')).toBe(true);
+    adapter.close();
+  });
+
+  it('probes one fallback config on ambiguous 1007 and commits it after setupComplete', async () => {
+    const { adapter, sockets, events, getCallCount } = createScriptedLiveAdapter({
+      model: 'gemini-3.1-flash-live-preview',
+      script: [[1007, 'Request contains an invalid argument.'], 'ready'],
+    });
+
+    await adapter.connect({ onEvent: (e) => events.push(e) });
+
+    expect(getCallCount()).toBe(2);
+    expect(getLiveSetupAt(sockets, 0).generationConfig.thinkingConfig).toEqual({
+      thinkingBudget: 0,
+    });
+    const setup2 = getLiveSetupAt(sockets, 1);
+    expect(setup2.generationConfig.thinkingConfig).toEqual({ thinkingBudget: 1 });
+    expect(setup2.realtimeInputConfig).toBeDefined();
+    expect(getGeminiThinkingConfig('gemini-3.1-flash-live-preview')).toEqual({
+      thinkingBudget: 1,
+    });
+    expect(events.some((e) => e.kind === 'error')).toBe(false);
+    adapter.close();
+  });
+
+  it('stops ambiguous probing after one failure and falls back to base setup without poisoning cache', async () => {
+    const { adapter, sockets, events, getCallCount } = createScriptedLiveAdapter({
+      model: 'gemini-3.1-flash-live-preview',
+      script: [
+        [1007, 'Request contains an invalid argument.'],
+        [1007, 'Request contains an invalid argument.'],
+        'ready',
+      ],
+    });
+
+    await adapter.connect({ onEvent: (e) => events.push(e) });
+
+    expect(getCallCount()).toBe(3);
+    expect(getLiveSetupAt(sockets, 0).generationConfig.thinkingConfig).toEqual({
+      thinkingBudget: 0,
+    });
+    const setup2 = getLiveSetupAt(sockets, 1);
+    expect(setup2.generationConfig.thinkingConfig).toEqual({ thinkingBudget: 1 });
+    expect(setup2.realtimeInputConfig).toBeDefined();
+    const setup3 = getLiveSetupAt(sockets, 2);
+    expect(setup3.generationConfig.thinkingConfig).toBeUndefined();
+    expect(setup3.generationConfig.maxOutputTokens).toBeUndefined();
+    expect(setup3.realtimeInputConfig).toBeUndefined();
+    expect(getGeminiThinkingConfig('gemini-3.1-flash-live-preview')).toEqual({
+      thinkingBudget: 0,
+    });
+    expect(events.some((e) => e.kind === 'error')).toBe(false);
+    adapter.close();
+  });
+
+  it('does not treat a non-thinking 1007 budget error as a thinking rejection', async () => {
+    const { adapter, sockets, events, getCallCount } = createScriptedLiveAdapter({
+      model: 'gemini-3.1-flash-live-preview',
+      script: [[1007, 'The request exceeded its token budget.'], 'ready'],
+    });
+
+    await adapter.connect({ onEvent: (e) => events.push(e) });
+
+    expect(getCallCount()).toBe(2);
+    const setup2 = getLiveSetupAt(sockets, 1);
+    expect(setup2.generationConfig.thinkingConfig).toBeUndefined();
+    expect(setup2.generationConfig.maxOutputTokens).toBeUndefined();
+    expect(setup2.realtimeInputConfig).toBeUndefined();
+    expect(getGeminiThinkingConfig('gemini-3.1-flash-live-preview')).toEqual({
+      thinkingBudget: 0,
+    });
     expect(events.some((e) => e.kind === 'error')).toBe(false);
     adapter.close();
   });

@@ -1,8 +1,19 @@
-import { describe, expect, it, vi } from 'vitest';
-import { fetchProviderModels } from '../src/providers/model-fetcher';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  DEFAULT_MODEL_PRESETS,
+  MODEL_CACHE_STORAGE_KEY,
+  fetchProviderModels,
+  loadModelCache,
+  parseGeminiModels,
+  saveModelCache,
+} from '../src/providers/model-fetcher';
 import { sanitizeSettings } from '../src/shared/settings';
 
 describe('fetchProviderModels', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   it('fetches Gemini models and splits Live Audio vs Flash Text cleanly', async () => {
     const fetchMock = vi.fn(async () =>
       new Response(
@@ -22,6 +33,66 @@ describe('fetchProviderModels', () => {
               name: 'models/gemini-2.5-flash-native-audio-preview',
               displayName: 'Gemini 2.5 Flash Native Audio',
               supportedGenerationMethods: ['bidiGenerateContent'],
+            },
+            {
+              name: 'models/gemini-3.1-flash-live-preview',
+              displayName: 'Gemini 3.1 Flash Live Preview',
+              supportedGenerationMethods: ['bidiGenerateContent'],
+            },
+            {
+              name: 'models/gemini-3.5-transcribe-live',
+              displayName: 'Gemini 3.5 Transcribe Live',
+              supportedGenerationMethods: ['bidiGenerateContent'],
+            },
+            {
+              name: 'models/gemini-robotics-er-2-streaming-preview',
+              displayName: 'Gemini Robotics ER 2 Streaming',
+              supportedGenerationMethods: ['bidiGenerateContent'],
+            },
+            {
+              name: 'models/gemini-live-duplex-1',
+              displayName: 'Gemini Live Duplex 1',
+              supportedGenerationMethods: ['bidiGenerateContent'],
+            },
+            {
+              name: 'models/gemini-3.5-flash-lite',
+              displayName: 'Gemini 3.5 Flash Lite',
+              supportedGenerationMethods: ['generateContent'],
+            },
+            {
+              name: 'models/gemini-2.5-flash-image',
+              displayName: 'Gemini 2.5 Flash Image',
+              supportedGenerationMethods: ['generateContent'],
+            },
+            {
+              name: 'models/gemini-robotics-er-2-preview',
+              displayName: 'Gemini Robotics ER 2',
+              supportedGenerationMethods: ['generateContent'],
+            },
+            {
+              name: 'models/gemini-3.5-transcribe',
+              displayName: 'Gemini 3.5 Transcribe',
+              supportedGenerationMethods: ['generateContent'],
+            },
+            {
+              name: 'models/gemini-2.5-computer-use-preview-10-2025',
+              displayName: 'Gemini 2.5 Computer Use',
+              supportedGenerationMethods: ['generateContent'],
+            },
+            {
+              name: 'models/deep-research-preview-04-2026',
+              displayName: 'Deep Research Preview',
+              supportedGenerationMethods: ['generateContent'],
+            },
+            {
+              name: 'models/antigravity-preview-latest',
+              displayName: 'Antigravity Preview',
+              supportedGenerationMethods: ['generateContent'],
+            },
+            {
+              name: 'models/lyria-3-pro-preview',
+              displayName: 'Lyria 3 Pro',
+              supportedGenerationMethods: ['generateContent'],
             },
             {
               name: 'models/embedding-001',
@@ -46,7 +117,68 @@ describe('fetchProviderModels', () => {
     expect(result.models.map((m) => [m.id, m.category])).toEqual([
       ['gemini-2.5-flash-native-audio-preview', 'live-audio'],
       ['gemini-2.0-flash-live-001', 'live-audio'],
+      ['gemini-3.1-flash-live-preview', 'live-audio'],
       ['gemini-2.5-flash', 'text'],
+      ['gemini-3.5-flash-lite', 'text'],
+    ]);
+  });
+
+  it('curates current Gemini presets without retired or non-translation models', () => {
+    const textIds = DEFAULT_MODEL_PRESETS.gemini
+      .filter((m) => m.category === 'text')
+      .map((m) => m.id);
+    expect(textIds).toContain('gemini-3.5-flash-lite');
+    expect(textIds).toContain('gemini-2.5-flash');
+    expect(textIds).not.toContain('gemini-2.5-flash-lite');
+    expect(textIds).not.toContain('gemini-2.0-flash');
+  });
+
+  it('keeps general omni/gemma text models and live-translate while filtering specialized Gemini families', () => {
+    const models = parseGeminiModels({
+      models: [
+        {
+          name: 'models/gemini-3.5-live-translate-preview',
+          displayName: 'Gemini 3.5 Live Translate Preview',
+          supportedGenerationMethods: ['bidiGenerateContent'],
+        },
+        {
+          name: 'models/gemini-live-duplex-1',
+          displayName: 'Gemini Live Duplex 1',
+          supportedGenerationMethods: ['bidiGenerateContent'],
+        },
+        {
+          name: 'models/gemini-3.5-transcribe-live',
+          displayName: 'Gemini 3.5 Transcribe Live',
+          supportedGenerationMethods: ['bidiGenerateContent'],
+        },
+        {
+          name: 'models/gemini-omni-flash',
+          displayName: 'Gemini Omni Flash',
+          supportedGenerationMethods: ['generateContent'],
+        },
+        {
+          name: 'models/gemma-3-27b-it',
+          displayName: 'Gemma 3 27B IT',
+          supportedGenerationMethods: ['generateContent'],
+        },
+        {
+          name: 'models/gemini-2.5-flash-image',
+          displayName: 'Gemini 2.5 Flash Image',
+          supportedGenerationMethods: ['generateContent'],
+        },
+        {
+          name: 'models/gemini-3.5-flash-lite',
+          displayName: 'Gemini 3.5 Flash Lite',
+          supportedGenerationMethods: ['generateContent'],
+        },
+      ],
+    });
+
+    expect(models.map((m) => m.id)).toEqual([
+      'gemini-3.5-live-translate-preview',
+      'gemini-omni-flash',
+      'gemma-3-27b-it',
+      'gemini-3.5-flash-lite',
     ]);
   });
 
@@ -200,5 +332,229 @@ describe('fetchProviderModels', () => {
     expect(missingGemini.ok).toBe(false);
     expect(missingGemini.models).toEqual([]);
     expect(missingGemini.error).toBeTruthy();
+  });
+
+  it('sanitizes stale non-translation entries from cached Gemini model lists', async () => {
+    vi.stubGlobal('chrome', {
+      storage: {
+        local: {
+          get: vi.fn(async () => ({
+            [MODEL_CACHE_STORAGE_KEY]: {
+              gemini: [
+                { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', category: 'text' },
+                { id: 'gemini-2.5-flash-image', label: 'Gemini 2.5 Flash Image', category: 'text' },
+                {
+                  id: 'gemini-3.1-flash-live-preview',
+                  label: 'Gemini 3.1 Flash Live Preview',
+                  category: 'live-audio',
+                },
+                {
+                  id: 'gemini-3.5-transcribe-live',
+                  label: 'Gemini 3.5 Transcribe Live',
+                  category: 'live-audio',
+                },
+                {
+                  id: 'gemini-live-duplex-1',
+                  label: 'Gemini Live Duplex 1',
+                  category: 'live-audio',
+                },
+                {
+                  id: 'gemini-3.5-live-translate-preview',
+                  label: 'Gemini 3.5 Live Translate Preview',
+                  category: 'live-audio',
+                },
+                {
+                  id: 'gemini-omni-flash',
+                  label: 'Gemini Omni Flash',
+                  category: 'text',
+                },
+              ],
+            },
+          })),
+        },
+      },
+    });
+
+    const cache = await loadModelCache();
+    expect(cache.gemini?.map((m) => m.id)).toEqual([
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-live-preview',
+      'gemini-3.5-live-translate-preview',
+      'gemini-omni-flash',
+    ]);
+  });
+});
+
+describe('model-fetcher edge cases', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('parses malformed Gemini model payloads defensively and dedupes repeated ids', () => {
+    expect(parseGeminiModels(null)).toEqual([]);
+    expect(parseGeminiModels({ models: 'not-array' })).toEqual([]);
+    expect(
+      parseGeminiModels({
+        models: [
+          'bad-entry',
+          { displayName: 'No Name', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/', supportedGenerationMethods: ['generateContent'] },
+          {
+            name: 'models/gemini-3.5-flash-lite',
+            supportedGenerationMethods: ['generateContent'],
+          },
+          {
+            name: 'models/gemini-3.5-flash-lite',
+            displayName: 'Duplicate',
+            supportedGenerationMethods: ['generateContent'],
+          },
+          { name: 'models/gemini-text-nomethods' },
+          {
+            name: 'models/gemini-2.5-flash-native-audio-preview',
+            displayName: '   ',
+            supportedGenerationMethods: 'bad',
+          },
+        ],
+      }),
+    ).toEqual([
+      {
+        id: 'gemini-2.5-flash-native-audio-preview',
+        label: 'gemini-2.5-flash-native-audio-preview',
+        category: 'live-audio',
+      },
+      {
+        id: 'gemini-3.5-flash-lite',
+        label: 'gemini-3.5-flash-lite',
+        category: 'text',
+      },
+    ]);
+  });
+
+  it('returns provider-specific errors for HTTP failures, missing keys, network errors, and failed Ollama fallback', async () => {
+    const geminiHttp = await fetchProviderModels(
+      'gemini',
+      sanitizeSettings({ keys: { geminiApiKey: 'gm-test' } }),
+      { fetchImpl: vi.fn(async () => new Response('', { status: 500 })) },
+    );
+    expect(geminiHttp).toMatchObject({
+      ok: false,
+      models: [],
+      error: 'Gemini API trả về HTTP 500',
+    });
+
+    const groqMissing = await fetchProviderModels('groq', sanitizeSettings({}));
+    expect(groqMissing).toMatchObject({ ok: false, models: [], error: 'Chưa nhập Groq API Key' });
+
+    const openaiMissing = await fetchProviderModels('openai', sanitizeSettings({}));
+    expect(openaiMissing).toMatchObject({ ok: false, error: 'Chưa nhập OpenAI API Key' });
+
+    const openaiHttp = await fetchProviderModels(
+      'openai',
+      sanitizeSettings({ keys: { openaiApiKey: 'sk-test' } }),
+      { fetchImpl: vi.fn(async () => new Response('', { status: 401 })) },
+    );
+    expect(openaiHttp).toMatchObject({ ok: false, error: 'OpenAI API trả về HTTP 401' });
+
+    const networkErr = await fetchProviderModels(
+      'gemini',
+      sanitizeSettings({ keys: { geminiApiKey: 'gm-test' } }),
+      {
+        fetchImpl: vi.fn(async () => {
+          throw new Error('network down');
+        }),
+      },
+    );
+    expect(networkErr).toMatchObject({ ok: false, error: 'network down' });
+
+    const ollamaFail = await fetchProviderModels(
+      'openai-compatible',
+      sanitizeSettings({
+        keys: {
+          openaiCompatibleBaseUrl: 'http://localhost:11434/v1',
+          openaiCompatibleApiKey: '',
+        },
+      }),
+      {
+        fetchImpl: vi
+          .fn()
+          .mockResolvedValueOnce(new Response('Not Found', { status: 404 }))
+          .mockResolvedValueOnce(new Response('', { status: 500 })),
+      },
+    );
+    expect(ollamaFail).toMatchObject({ ok: false, error: 'Endpoint trả về HTTP 404' });
+  });
+
+  it('uses the Groq key for api.groq.com OpenAI-compatible endpoints and trims trailing base-url slashes', async () => {
+    let capturedUrl = '';
+    let capturedAuth = '';
+    const compatFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      capturedUrl =
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      capturedAuth = new Headers(init?.headers).get('Authorization') ?? '';
+      return new Response(JSON.stringify({ data: [{ id: 'llama-3.1-8b-instant' }] }), {
+        status: 200,
+      });
+    });
+
+    const res = await fetchProviderModels(
+      'openai-compatible',
+      sanitizeSettings({
+        keys: {
+          openaiCompatibleBaseUrl: 'https://api.groq.com/openai/v1///',
+          openaiCompatibleApiKey: '',
+          groqApiKey: 'gsk-fallback',
+        },
+      }),
+      { fetchImpl: compatFetch },
+    );
+
+    expect(res.ok).toBe(true);
+    expect(res.models.map((m) => m.id)).toEqual(['llama-3.1-8b-instant']);
+    expect(capturedUrl).toBe('https://api.groq.com/openai/v1/models');
+    expect(capturedAuth).toBe('Bearer gsk-fallback');
+  });
+
+  it('sanitizes malformed cache entries, saves preserving other vendors, and returns empty on storage errors', async () => {
+    const setSpy = vi.fn(async () => {});
+    vi.stubGlobal('chrome', {
+      storage: {
+        local: {
+          get: vi.fn(async () => ({
+            [MODEL_CACHE_STORAGE_KEY]: {
+              gemini: [
+                { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', category: 'text' },
+                { id: 'bad-label', label: 1, category: 'text' },
+                { id: 'bad-cat', label: 'Bad', category: 'weird' },
+              ],
+            },
+          })),
+          set: setSpy,
+        },
+      },
+    });
+
+    const loaded = await loadModelCache();
+    expect(loaded.gemini).toEqual([
+      { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', category: 'text' },
+    ]);
+
+    const saved = await saveModelCache('groq', [
+      { id: 'whisper-large-v3', label: 'Whisper Large v3', category: 'whisper' },
+    ]);
+    expect(saved.gemini?.map((m) => m.id)).toEqual(['gemini-3.5-flash-lite']);
+    expect(saved.groq?.map((m) => m.id)).toEqual(['whisper-large-v3']);
+    expect(setSpy).toHaveBeenCalledWith({ [MODEL_CACHE_STORAGE_KEY]: saved });
+
+    vi.stubGlobal('chrome', {
+      storage: {
+        local: {
+          get: vi.fn(async () => {
+            throw new Error('storage unavailable');
+          }),
+          set: vi.fn(async () => {}),
+        },
+      },
+    });
+    expect(await loadModelCache()).toEqual({});
   });
 });

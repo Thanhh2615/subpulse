@@ -442,12 +442,66 @@ export function createMediaObserver(
 
     const handleTimeUpdate = () => callbacks.onTimeUpdate(next.currentTime || 0);
     const handleSeeked = () => callbacks.onSeeked(next.currentTime || 0);
-    const handlePlayPause = () => emitStateIfChanged();
+    let videoFrameHandle: number | null = null;
+
+    const stopVideoFrameLoop = (): void => {
+      const handle = videoFrameHandle;
+      videoFrameHandle = null;
+      if (
+        handle !== null &&
+        next instanceof HTMLVideoElement &&
+        typeof next.cancelVideoFrameCallback === 'function'
+      ) {
+        next.cancelVideoFrameCallback(handle);
+      }
+    };
+
+    const scheduleVideoFrameLoop = (): void => {
+      if (
+        disposed ||
+        primaryMedia !== next ||
+        videoFrameHandle !== null ||
+        next.paused ||
+        next.ended ||
+        !(next instanceof HTMLVideoElement) ||
+        typeof next.requestVideoFrameCallback !== 'function' ||
+        typeof next.cancelVideoFrameCallback !== 'function'
+      ) {
+        return;
+      }
+      videoFrameHandle = next.requestVideoFrameCallback((_now, metadata) => {
+        videoFrameHandle = null;
+        if (disposed || primaryMedia !== next || next.paused || next.ended) {
+          return;
+        }
+        scheduleVideoFrameLoop();
+        const mediaTime = metadata?.mediaTime;
+        if (typeof mediaTime === 'number' && Number.isFinite(mediaTime)) {
+          callbacks.onTimeUpdate(mediaTime);
+        }
+      });
+    };
+
+    const handlePlayPause = () => {
+      if (next.paused || next.ended) {
+        stopVideoFrameLoop();
+      } else {
+        scheduleVideoFrameLoop();
+      }
+      emitStateIfChanged();
+    };
+    const handleEnded = () => {
+      stopVideoFrameLoop();
+      emitStateIfChanged();
+    };
     const handleTrackLoad = () => {
       harvestTextTracks(next);
       callbacks.onPrimaryMediaChange?.(next);
     };
-    const handleDurationOrEmptied = () => {
+    const handleDurationOrEmptied = (event: Event) => {
+      if (event.type === 'emptied') {
+        stopVideoFrameLoop();
+      }
       callbacks.onPrimaryMediaChange?.(next);
       emitStateIfChanged();
     };
@@ -456,6 +510,7 @@ export function createMediaObserver(
     next.addEventListener('seeked', handleSeeked);
     next.addEventListener('play', handlePlayPause);
     next.addEventListener('pause', handlePlayPause);
+    next.addEventListener('ended', handleEnded);
     next.addEventListener('loadedmetadata', handleTrackLoad);
     next.addEventListener('durationchange', handleDurationOrEmptied);
     next.addEventListener('emptied', handleDurationOrEmptied);
@@ -464,12 +519,15 @@ export function createMediaObserver(
 
     harvestTextTracks(next);
     callbacks.onPrimaryMediaChange?.(next);
+    scheduleVideoFrameLoop();
 
     mediaCleanup = () => {
+      stopVideoFrameLoop();
       next.removeEventListener('timeupdate', handleTimeUpdate);
       next.removeEventListener('seeked', handleSeeked);
       next.removeEventListener('play', handlePlayPause);
       next.removeEventListener('pause', handlePlayPause);
+      next.removeEventListener('ended', handleEnded);
       next.removeEventListener('loadedmetadata', handleTrackLoad);
       next.removeEventListener('durationchange', handleDurationOrEmptied);
       next.removeEventListener('emptied', handleDurationOrEmptied);

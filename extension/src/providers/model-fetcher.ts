@@ -40,9 +40,9 @@ export const DEFAULT_MODEL_PRESETS: Readonly<Record<ModelVendor, readonly ModelO
       label: 'Gemini 2.5 Native Audio (09-2025)',
       category: 'live-audio',
     },
+    { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', category: 'text' },
     { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', category: 'text' },
-    { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash Lite', category: 'text' },
-    { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash', category: 'text' },
+    { id: 'gemini-flash-lite-latest', label: 'Gemini Flash Lite Latest', category: 'text' },
   ],
   groq: [
     { id: 'whisper-large-v3-turbo', label: 'Whisper Large v3 Turbo', category: 'whisper' },
@@ -110,6 +110,34 @@ function scoreGeminiLiveModel(id: string): number {
   return 2;
 }
 
+function isUnusableGeminiLiveModel(id: string): boolean {
+  const lower = id.toLowerCase();
+  return (
+    lower.includes('transcribe') ||
+    lower.includes('robotics') ||
+    lower.includes('duplex')
+  );
+}
+
+function isUnusableGeminiTextModel(id: string): boolean {
+  const lower = id.toLowerCase();
+  return (
+    lower.includes('embedding') ||
+    lower.includes('imagen') ||
+    lower.includes('veo') ||
+    lower.includes('aqa') ||
+    lower.includes('tts') ||
+    lower.includes('image') ||
+    lower.includes('nano-banana') ||
+    lower.includes('lyria') ||
+    lower.includes('transcribe') ||
+    lower.includes('robotics') ||
+    lower.includes('computer-use') ||
+    lower.includes('deep-research') ||
+    lower.includes('antigravity')
+  );
+}
+
 export function parseGeminiModels(payload: unknown): ModelOption[] {
   if (!isRecord(payload) || !Array.isArray(payload.models)) {
     return [];
@@ -140,17 +168,13 @@ export function parseGeminiModels(payload: unknown): ModelOption[] {
       lower.includes('live') ||
       lower.includes('native-audio');
     if (isLive) {
-      liveModels.push({ id, label, category: 'live-audio' });
+      if (!isUnusableGeminiLiveModel(id)) {
+        liveModels.push({ id, label, category: 'live-audio' });
+      }
       continue;
     }
 
-    const skipText =
-      lower.includes('embedding') ||
-      lower.includes('imagen') ||
-      lower.includes('veo') ||
-      lower.includes('aqa') ||
-      lower.includes('tts');
-    if (!skipText && methods.includes('generateContent')) {
+    if (!isUnusableGeminiTextModel(id) && methods.includes('generateContent')) {
       textModels.push({ id, label, category: 'text' });
     }
   }
@@ -458,6 +482,30 @@ export async function fetchProviderModels(
   }
 }
 
+function isValidCachedModelOption(item: unknown): item is ModelOption {
+  if (!isRecord(item)) {
+    return false;
+  }
+  if (typeof item.id !== 'string' || typeof item.label !== 'string') {
+    return false;
+  }
+  return (
+    item.category === 'live-audio' ||
+    item.category === 'whisper' ||
+    item.category === 'text'
+  );
+}
+
+function isUsableCachedGeminiModel(option: ModelOption): boolean {
+  if (option.category === 'live-audio') {
+    return !isUnusableGeminiLiveModel(option.id);
+  }
+  if (option.category === 'text') {
+    return !isUnusableGeminiTextModel(option.id);
+  }
+  return true;
+}
+
 export async function loadModelCache(): Promise<ModelCacheMap> {
   try {
     const stored = await chrome.storage.local.get(MODEL_CACHE_STORAGE_KEY);
@@ -480,20 +528,17 @@ export async function loadModelCache(): Promise<ModelCacheMap> {
       }
       const parsed: ModelOption[] = [];
       for (const item of list) {
-        if (
-          isRecord(item) &&
-          typeof item.id === 'string' &&
-          typeof item.label === 'string' &&
-          (item.category === 'live-audio' ||
-            item.category === 'whisper' ||
-            item.category === 'text')
-        ) {
-          parsed.push({
-            id: item.id,
-            label: item.label,
-            category: item.category,
-          });
+        if (!isValidCachedModelOption(item)) {
+          continue;
         }
+        if (vendor === 'gemini' && !isUsableCachedGeminiModel(item)) {
+          continue;
+        }
+        parsed.push({
+          id: item.id,
+          label: item.label,
+          category: item.category,
+        });
       }
       if (parsed.length > 0) {
         out[vendor] = parsed;

@@ -128,12 +128,17 @@ describe('vod-decode-engine helpers', () => {
     expect(hasBlockedHlsEncryption('#EXTM3U\n#EXTINF:6,\nseg.ts\n#EXT-X-ENDLIST')).toBe(false);
   });
 
-  it('disables UrlSource retries for 4xx HTTP errors and AbortError', () => {
+  it('disables UrlSource retries for permanent 4xx HTTP errors and allows retry for transient 408/425/429/5xx and AbortError', () => {
     expect(vodUrlRetryDelay(0, new Error('HTTP 403 Forbidden'))).toBeNull();
     expect(vodUrlRetryDelay(0, new Error('HTTP 404 Not Found'))).toBeNull();
+    expect(vodUrlRetryDelay(0, new Error('HTTP 408 Request Timeout'))).toBe(0.4);
+    expect(vodUrlRetryDelay(0, new Error('HTTP 425 Too Early'))).toBe(0.4);
+    expect(vodUrlRetryDelay(0, new Error('HTTP 429 Too Many Requests'))).toBe(0.4);
+    expect(vodUrlRetryDelay(0, new Error('HTTP 503 Service Unavailable'))).toBe(0.4);
     const abortErr = new Error('aborted');
     abortErr.name = 'AbortError';
     expect(vodUrlRetryDelay(0, abortErr)).toBeNull();
+    expect(vodUrlRetryDelay(0, new Error('failed loading clip-404-audio.mp4'))).toBe(0.4);
   });
 
   it('custom fetchFn applies credentials policy, links job AbortSignal, blocks encrypted .m3u8, and caps 200 OK > 2 MiB', async () => {
@@ -177,6 +182,12 @@ describe('vod-decode-engine helpers', () => {
       }
       if (url.includes('forbidden.mp4')) {
         return new Response('Forbidden', { status: 403 });
+      }
+      if (url.includes('transient-503.mp4')) {
+        return new Response('Unavailable', { status: 503 });
+      }
+      if (url.includes('rate-limited-429.mp4')) {
+        return new Response('Slow down', { status: 429 });
       }
       return new Response(new Uint8Array(64), {
         status: 206,
@@ -240,6 +251,14 @@ describe('vod-decode-engine helpers', () => {
     await expect(
       fetchFn2('https://cdn.external.net/forbidden.mp4'),
     ).rejects.toMatchObject({ code: 'FETCH_BLOCKED' });
+
+    // Transient 503/429 throw plain Error so UrlSource can retry once before classifying transient
+    const transient503 = fetchFn2('https://cdn.external.net/transient-503.mp4');
+    await expect(transient503).rejects.toThrow('Media HTTP 503');
+    await expect(transient503).rejects.not.toMatchObject({ code: 'FETCH_BLOCKED' });
+    const rateLimited429 = fetchFn2('https://cdn.external.net/rate-limited-429.mp4');
+    await expect(rateLimited429).rejects.toThrow('Media HTTP 429');
+    await expect(rateLimited429).rejects.not.toMatchObject({ code: 'FETCH_BLOCKED' });
   });
 
   it('sniffs #EXTM3U AES-128 on opaque octet-stream URLs, passes HTTP 416 through, preserves redirected url, and allows >2 MiB 200 OK HLS segments', async () => {
@@ -710,5 +729,294 @@ describe('createVodDecodeEngine', () => {
       expect(res3.nextSliceOffsetSec).toBeCloseTo(15, 2);
       expect(res3.pcm16k.length).toBe(16000 * 15);
     }
+  });
+
+  it('classifies transient HTTP 5xx/429/timeout errors as TRANSCRIBE_FAILED and permanent 4xx as FETCH_BLOCKED', async () => {
+    const makeThrowingInput = (err: Error): VodInputLike => {
+      const base = makeFakeInput({ samples: [] }).input;
+      return {
+        ...base,
+        disposed: false,
+        getPrimaryAudioTrack: async () => {
+          throw err;
+        },
+        dispose() {
+          this.disposed = true;
+        },
+      };
+    };
+
+    const engine503 = createVodDecodeEngine({
+      createUrlInput: () => makeThrowingInput(new Error('Media HTTP 503')),
+    });
+    const res503 = await engine503.decodeWindow({
+      type: 'DECODE_WINDOW',
+      jobId: 'j-503',
+      windowStartSec: 0,
+      windowEndSec: 5,
+      source: { kind: 'direct-url', url: 'https://cdn.example/503.mp4' },
+    });
+    expect(res503.ok).toBe(false);
+    if (!res503.ok) {
+      expect(res503.errorCode).toBe('TRANSCRIBE_FAILED');
+    }
+
+    const engine429 = createVodDecodeEngine({
+      createUrlInput: () => makeThrowingInput(new Error('Media HTTP 429')),
+    });
+    const res429 = await engine429.decodeWindow({
+      type: 'DECODE_WINDOW',
+      jobId: 'j-429',
+      windowStartSec: 0,
+      windowEndSec: 5,
+      source: { kind: 'direct-url', url: 'https://cdn.example/429.mp4' },
+    });
+    expect(res429.ok).toBe(false);
+    if (!res429.ok) {
+      expect(res429.errorCode).toBe('TRANSCRIBE_FAILED');
+    }
+
+    const engine403 = createVodDecodeEngine({
+      createUrlInput: () => makeThrowingInput(new Error('Media HTTP 403')),
+    });
+    const res403 = await engine403.decodeWindow({
+      type: 'DECODE_WINDOW',
+      jobId: 'j-403',
+      windowStartSec: 0,
+      windowEndSec: 5,
+      source: { kind: 'direct-url', url: 'https://cdn.example/403.mp4' },
+    });
+    expect(res403.ok).toBe(false);
+    if (!res403.ok) {
+      expect(res403.errorCode).toBe('FETCH_BLOCKED');
+    }
+  });
+
+  it('caches decoded MSE full-segment PCM by segmentKey and slices subsequent offsets without re-decoding', async () => {
+    const samples: VodAudioSampleLike[] = [];
+    const chunkValues = [0.1, 0.2, 0.3, 0.4];
+    for (let i = 0; i < 4; i += 1) {
+      samples.push(
+        makeFakeSample({
+          timestamp: i * 5,
+          duration: 5,
+          sampleRate: 16000,
+          channels: [new Float32Array(16000 * 5).fill(chunkValues[i] ?? 0.1)],
+        }).sample,
+      );
+    }
+    const fake = makeFakeInput({ firstTimestamp: 0, samples });
+    const createBufferInput = vi.fn(() => fake.input);
+    const engine = createVodDecodeEngine({ createBufferInput });
+    const segBase64 = encodeUint8ArrayToBase64(new Uint8Array([1, 2, 3]));
+    const sourceBase = {
+      kind: 'mse-segment' as const,
+      mimeType: 'audio/mp4',
+      startSec: 100,
+      endSec: 120,
+      initBase64: '',
+      segmentBase64: segBase64,
+      segmentKey: '100:120',
+    };
+
+    const first = await engine.decodeWindow({
+      type: 'DECODE_WINDOW',
+      jobId: 'mse-cache-0',
+      windowStartSec: 100,
+      windowEndSec: 115,
+      source: { ...sourceBase, sliceOffsetSec: 0 },
+    });
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(first.effectiveStartSec).toBeCloseTo(100, 2);
+    expect(first.effectiveEndSec).toBeCloseTo(115, 2);
+    expect(first.nextSliceOffsetSec).toBeCloseTo(15, 2);
+    expect(first.pcm16k.length).toBe(16000 * 15);
+    expect(createBufferInput).toHaveBeenCalledTimes(1);
+
+    const second = await engine.decodeWindow({
+      type: 'DECODE_WINDOW',
+      jobId: 'mse-cache-1',
+      windowStartSec: 115,
+      windowEndSec: 120,
+      source: { ...sourceBase, sliceOffsetSec: 15 },
+    });
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    expect(createBufferInput).toHaveBeenCalledTimes(1);
+    expect(second.pcm16k.length).toBe(16000 * 5);
+    expect(second.effectiveStartSec).toBeCloseTo(115, 2);
+    expect(second.effectiveEndSec).toBeCloseTo(120, 2);
+    expect(second.nextSliceOffsetSec).toBeUndefined();
+    expect(second.pcm16k[100]).toBeGreaterThan(10000);
+  });
+
+  it('caps full MSE cache decode at 60s and decodes continuation slices from original bytes', async () => {
+    const samples: VodAudioSampleLike[] = [];
+    for (let i = 0; i < 14; i += 1) {
+      samples.push(
+        makeFakeSample({
+          timestamp: i * 5,
+          duration: 5,
+          sampleRate: 16000,
+          channels: [new Float32Array(16000 * 5).fill(0.1 + i * 0.01)],
+        }).sample,
+      );
+    }
+    const fakeFull = makeFakeInput({ firstTimestamp: 0, samples });
+    const contSample = makeFakeSample({
+      timestamp: 65,
+      duration: 5,
+      sampleRate: 16000,
+      channels: [new Float32Array(16000 * 5).fill(0.8)],
+    }).sample;
+    const fakeCont = makeFakeInput({ firstTimestamp: 0, samples: [contSample] });
+    const queue = [fakeFull.input, fakeCont.input];
+    const createBufferInput = vi.fn(() => queue.shift() ?? fakeFull.input);
+    const engine = createVodDecodeEngine({ createBufferInput });
+    const sourceBase = {
+      kind: 'mse-segment' as const,
+      mimeType: 'audio/mp4',
+      startSec: 100,
+      endSec: 170,
+      initBase64: '',
+      segmentBase64: encodeUint8ArrayToBase64(new Uint8Array([1, 2, 3])),
+      segmentKey: '100:170',
+    };
+    const first = await engine.decodeWindow({
+      type: 'DECODE_WINDOW',
+      jobId: 'mse-long-0',
+      windowStartSec: 100,
+      windowEndSec: 115,
+      source: { ...sourceBase, sliceOffsetSec: 0 },
+    });
+    expect(first.ok).toBe(true);
+    if (first.ok) expect(first.nextSliceOffsetSec).toBeCloseTo(15, 2);
+    expect(createBufferInput).toHaveBeenCalledTimes(1);
+    const cont = await engine.decodeWindow({
+      type: 'DECODE_WINDOW',
+      jobId: 'mse-long-65',
+      windowStartSec: 165,
+      windowEndSec: 170,
+      source: { ...sourceBase, sliceOffsetSec: 65 },
+    });
+    expect(cont.ok).toBe(true);
+    if (cont.ok) {
+      expect(cont.pcm16k.length).toBe(16000 * 5);
+      expect(cont.effectiveStartSec).toBeCloseTo(165, 2);
+      expect(cont.pcm16k[100]).toBeGreaterThan(10000);
+    }
+    expect(createBufferInput).toHaveBeenCalledTimes(2);
+    engine.resetCache();
+    const afterReset = await engine.decodeWindow({
+      type: 'DECODE_WINDOW',
+      jobId: 'mse-long-after-reset',
+      windowStartSec: 100,
+      windowEndSec: 115,
+      source: { ...sourceBase, sliceOffsetSec: 0 },
+    });
+    expect(afterReset.ok).toBe(true);
+    expect(createBufferInput).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not cache MSE full PCM when segment fits within a single 15s slice', async () => {
+    const makeShortFake = () =>
+      makeFakeInput({
+        firstTimestamp: 0,
+        samples: [
+          makeFakeSample({
+            timestamp: 0,
+            duration: 5,
+            sampleRate: 16000,
+            channels: [new Float32Array(16000 * 5).fill(0.3)],
+          }).sample,
+        ],
+      });
+    const createBufferInput = vi.fn(() => makeShortFake().input);
+    const engine = createVodDecodeEngine({ createBufferInput });
+    const source = {
+      kind: 'mse-segment' as const,
+      mimeType: 'audio/mp4',
+      startSec: 0,
+      endSec: 5,
+      initBase64: '',
+      segmentBase64: encodeUint8ArrayToBase64(new Uint8Array([1, 2, 3])),
+      segmentKey: 'short-key',
+    };
+    const first = await engine.decodeWindow({ type: 'DECODE_WINDOW', jobId: 's1', windowStartSec: 0, windowEndSec: 5, source });
+    expect(first.ok).toBe(true);
+    const second = await engine.decodeWindow({ type: 'DECODE_WINDOW', jobId: 's2', windowStartSec: 0, windowEndSec: 5, source });
+    expect(second.ok).toBe(true);
+    expect(createBufferInput).toHaveBeenCalledTimes(2);
+  });
+
+  it('cancelling one of two concurrent URL jobs on the same Input keeps the shared Input alive for the sibling', async () => {
+    let releaseAll!: () => void;
+    const waitAll = new Promise<void>((resolve) => {
+      releaseAll = resolve;
+    });
+    const disposeSpy = vi.fn();
+    const track: VodAudioTrackLike = {
+      isLive: async () => false,
+      canDecode: async () => true,
+      getFirstTimestampOrNull: async () => 0,
+    };
+    const input: VodInputLike = {
+      disposed: false,
+      getPrimaryAudioTrack: async () => track,
+      createAudioSampleIterator() {
+        async function* gen(): AsyncGenerator<VodAudioSampleLike, void, unknown> {
+          await waitAll;
+          yield makeFakeSample({
+            timestamp: 0,
+            duration: 0.5,
+            sampleRate: 16000,
+            channels: [new Float32Array(8000).fill(0.2)],
+          }).sample;
+        }
+        return gen();
+      },
+      dispose() {
+        this.disposed = true;
+        disposeSpy();
+      },
+    };
+    const engine = createVodDecodeEngine({
+      createUrlInput: vi.fn(() => input),
+    });
+    const source = {
+      kind: 'direct-url' as const,
+      url: 'https://cdn.example/shared.mp4',
+      pageUrl: 'https://site.example/watch',
+    };
+
+    const p1 = engine.decodeWindow({
+      type: 'DECODE_WINDOW',
+      jobId: 'conc-1',
+      windowStartSec: 0,
+      windowEndSec: 5,
+      source,
+    });
+    const p2 = engine.decodeWindow({
+      type: 'DECODE_WINDOW',
+      jobId: 'conc-2',
+      windowStartSec: 5,
+      windowEndSec: 10,
+      source,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    engine.cancelJob('conc-1');
+    expect(disposeSpy).not.toHaveBeenCalled();
+
+    releaseAll();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.ok).toBe(false);
+    if (!r1.ok) {
+      expect(r1.errorCode).toBe('CANCELLED');
+    }
+    expect(r2.ok).toBe(true);
+    expect(disposeSpy).not.toHaveBeenCalled();
   });
 });

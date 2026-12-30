@@ -1,6 +1,14 @@
 import { createPrefixStabilizer } from '../core/prefix-stabilizer';
 import { buildLiveAudioSystemPrompt } from '../core/prompt-builder';
 import type { TranslationContextConfig } from '../shared/types';
+import {
+  classifyGeminiThinkingRejection,
+  computeNextGeminiThinkingConfig,
+  GEMINI_THINKING_MAX_ATTEMPTS,
+  getGeminiThinkingConfig,
+  markGeminiThinkingRejected,
+  type GeminiThinkingConfig,
+} from './gemini-thinking';
 import { parseGeminiModels } from './model-fetcher';
 import {
   createBrowserWebSocket,
@@ -11,6 +19,12 @@ import {
   type WebSocketFactory,
   type WebSocketLike,
 } from './types';
+
+const MAX_LIVE_MODEL_CANDIDATES = 2;
+const LIVE_NON_THINKING_FALLBACK_STEPS = 2;
+const MAX_LIVE_CONNECT_ATTEMPTS =
+  MAX_LIVE_MODEL_CANDIDATES * GEMINI_THINKING_MAX_ATTEMPTS +
+  LIVE_NON_THINKING_FALLBACK_STEPS;
 
 export interface GeminiLiveConfig {
   readonly apiKey: string;
@@ -37,8 +51,6 @@ type HandshakeOutcome =
       readonly code: 'AUTH_REQUIRED' | 'CONNECTION_ERROR';
       readonly message: string;
     };
-
-const GEMINI_THINKING_LIVE_MODEL_RE = /gemini-(?:2\.5|3)/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -89,6 +101,10 @@ function isAuthCloseReason(code: number, reason: string): boolean {
   return /api.?key|unauth|permission|denied|forbidden|credential|invalid.?key/i.test(
     reason,
   );
+}
+
+function namesUnknownNonThinkingField(reason: string): boolean {
+  return /(?:unknown name|unrecognized field)\s+"(?!thinking)/i.test(reason);
 }
 
 function clampFiniteInt(
@@ -257,6 +273,10 @@ export function createGeminiLiveAdapter(
   let advancedConfigFallbackTried = false;
   let modalityFallbackTried = false;
   let discoveredModelTried = false;
+  let liveThinkingOverride: { readonly config: GeminiThinkingConfig | undefined } | null =
+    null;
+  let pendingLiveThinkingRejection: GeminiThinkingConfig | null = null;
+  let liveAmbiguousThinkingProbeUsed = false;
   let resumptionHandle = '';
 
   let sourceLang = config.sourceLang;
@@ -299,6 +319,30 @@ export function createGeminiLiveAdapter(
       return;
     }
     callbacks?.onEvent(ev);
+  }
+
+  function clearLiveThinkingProbe(): void {
+    liveThinkingOverride = null;
+    pendingLiveThinkingRejection = null;
+  }
+
+  function resolveLiveThinkingConfig(): GeminiThinkingConfig | undefined {
+    if (liveThinkingOverride) {
+      return liveThinkingOverride.config;
+    }
+    return getGeminiThinkingConfig(activeModel);
+  }
+
+  function commitLiveThinkingProbe(): void {
+    if (!pendingLiveThinkingRejection) {
+      return;
+    }
+    markGeminiThinkingRejected(
+      activeModel,
+      pendingLiveThinkingRejection,
+      'generic',
+    );
+    clearLiveThinkingProbe();
   }
 
   function buildSystemPrompt(): string {
@@ -557,6 +601,7 @@ export function createGeminiLiveAdapter(
 
       const socket = createWs(url);
       ws = socket;
+      let sentThinkingConfig: GeminiThinkingConfig | undefined;
 
       let setupTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
         if (handshakeSettled) {
@@ -615,8 +660,10 @@ export function createGeminiLiveAdapter(
         };
         if (useAdvancedSetup) {
           generationConfig.maxOutputTokens = 256;
-          if (GEMINI_THINKING_LIVE_MODEL_RE.test(activeModel)) {
-            generationConfig.thinkingConfig = { thinkingBudget: 0 };
+          const thinkingConfig = resolveLiveThinkingConfig();
+          sentThinkingConfig = thinkingConfig;
+          if (thinkingConfig) {
+            generationConfig.thinkingConfig = thinkingConfig;
           }
         }
         const setupConfig: Record<string, unknown> = {
@@ -703,6 +750,7 @@ export function createGeminiLiveAdapter(
         }
 
         if (turn.setupComplete && !setupReady) {
+          commitLiveThinkingProbe();
           setupReady = true;
           reconnectAttempts = 0;
           emit({ kind: 'status', telemetryMode: 'LIVE' });
@@ -792,18 +840,6 @@ export function createGeminiLiveAdapter(
         }
 
         void (async () => {
-          if (
-            !isAuthCloseReason(code, reason) &&
-            code === 1007 &&
-            useAdvancedSetup &&
-            !advancedConfigFallbackTried
-          ) {
-            advancedConfigFallbackTried = true;
-            useAdvancedSetup = false;
-            resumptionHandle = '';
-            finishHandshake({ kind: 'retry' });
-            return;
-          }
           if (!isAuthCloseReason(code, reason) && (code === 1007 || code === 1008)) {
             if (
               !useAudioTranscription &&
@@ -812,6 +848,53 @@ export function createGeminiLiveAdapter(
             ) {
               useAudioTranscription = true;
               modalityFallbackTried = true;
+              finishHandshake({ kind: 'retry' });
+              return;
+            }
+            const liveThinkingConfig = useAdvancedSetup
+              ? sentThinkingConfig
+              : undefined;
+            const thinkingRejection =
+              code === 1007 && liveThinkingConfig
+                ? classifyGeminiThinkingRejection(reason)
+                : undefined;
+            if (thinkingRejection?.kind === 'explicit' && liveThinkingConfig) {
+              markGeminiThinkingRejected(
+                activeModel,
+                liveThinkingConfig,
+                thinkingRejection.hint,
+              );
+              clearLiveThinkingProbe();
+              finishHandshake({ kind: 'retry' });
+              return;
+            }
+            if (
+              thinkingRejection?.kind === 'ambiguous' &&
+              liveThinkingConfig &&
+              !liveAmbiguousThinkingProbeUsed &&
+              !namesUnknownNonThinkingField(reason)
+            ) {
+              liveAmbiguousThinkingProbeUsed = true;
+              liveThinkingOverride = {
+                config: computeNextGeminiThinkingConfig(
+                  activeModel,
+                  liveThinkingConfig,
+                  'generic',
+                ),
+              };
+              pendingLiveThinkingRejection = liveThinkingConfig;
+              finishHandshake({ kind: 'retry' });
+              return;
+            }
+            if (
+              code === 1007 &&
+              useAdvancedSetup &&
+              !advancedConfigFallbackTried
+            ) {
+              advancedConfigFallbackTried = true;
+              useAdvancedSetup = false;
+              resumptionHandle = '';
+              clearLiveThinkingProbe();
               finishHandshake({ kind: 'retry' });
               return;
             }
@@ -825,6 +908,8 @@ export function createGeminiLiveAdapter(
               if (altModel && altModel !== activeModel) {
                 activeModel = altModel;
                 useAudioTranscription = /native-audio/i.test(altModel);
+                clearLiveThinkingProbe();
+                liveAmbiguousThinkingProbeUsed = false;
                 finishHandshake({ kind: 'retry' });
                 return;
               }
@@ -860,7 +945,7 @@ export function createGeminiLiveAdapter(
   }
 
   async function openSocket(): Promise<void> {
-    for (let attempt = 0; attempt < 4; attempt += 1) {
+    for (let attempt = 0; attempt < MAX_LIVE_CONNECT_ATTEMPTS; attempt += 1) {
       if (closedByCaller) {
         return;
       }
@@ -877,6 +962,11 @@ export function createGeminiLiveAdapter(
         return;
       }
     }
+    emit({
+      kind: 'error',
+      code: 'CONNECTION_ERROR',
+      message: '[SubPulse:GeminiLive] Live connection fallback attempts exhausted',
+    });
   }
 
   return {
@@ -903,6 +993,8 @@ export function createGeminiLiveAdapter(
       advancedConfigFallbackTried = false;
       modalityFallbackTried = false;
       discoveredModelTried = false;
+      clearLiveThinkingProbe();
+      liveAmbiguousThinkingProbeUsed = false;
       resumptionHandle = '';
       if (!config.apiKey.trim()) {
         emit({

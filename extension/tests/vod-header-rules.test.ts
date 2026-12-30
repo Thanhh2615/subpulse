@@ -65,19 +65,19 @@ describe('createVodHeaderRuleService', () => {
     const ruleB = allRules.find((r) => r.condition.requestDomains?.includes('cdn-b.other.example'));
     expect(ruleA).toBeDefined();
     expect(ruleB).toBeDefined();
-    expect(ruleA!.id).toBeGreaterThanOrEqual(VOD_DNR_RULE_ID_MIN);
-    expect(ruleA!.id).toBeLessThanOrEqual(VOD_DNR_RULE_ID_MAX);
-    expect(ruleA!.id).not.toBe(ruleB!.id);
+    expect(ruleA?.id).toBeGreaterThanOrEqual(VOD_DNR_RULE_ID_MIN);
+    expect(ruleA?.id).toBeLessThanOrEqual(VOD_DNR_RULE_ID_MAX);
+    expect(ruleA?.id).not.toBe(ruleB?.id);
 
     // Must lock initiatorDomains, tabIds: [-1], requestDomains, and NEVER include websocket or Origin
-    expect(ruleA!.condition.initiatorDomains).toEqual(['ext-abc-123']);
-    expect(ruleA!.condition.tabIds).toEqual([-1]);
-    expect(ruleA!.condition.requestDomains).toEqual(['cdn-a.video.example']);
-    expect(ruleA!.condition.resourceTypes).toEqual(['xmlhttprequest', 'other']);
-    expect(ruleA!.condition.resourceTypes).not.toContain('websocket');
+    expect(ruleA?.condition.initiatorDomains).toEqual(['ext-abc-123']);
+    expect(ruleA?.condition.tabIds).toEqual([-1]);
+    expect(ruleA?.condition.requestDomains).toEqual(['cdn-a.video.example']);
+    expect(ruleA?.condition.resourceTypes).toEqual(['xmlhttprequest', 'other']);
+    expect(ruleA?.condition.resourceTypes).not.toContain('websocket');
 
     // Referer MUST be stripped to origin + '/' (no path or query token leak, no Origin header)
-    expect(ruleA!.action.requestHeaders).toEqual([
+    expect(ruleA?.action.requestHeaders).toEqual([
       {
         header: 'Referer',
         operation: 'set',
@@ -86,8 +86,8 @@ describe('createVodHeaderRuleService', () => {
     ]);
 
     await service.clearRuleForTab(11);
-    expect(fake.rules.has(ruleA!.id)).toBe(false);
-    expect(fake.rules.has(ruleB!.id)).toBe(true);
+    expect(ruleA ? fake.rules.has(ruleA.id) : true).toBe(false);
+    expect(ruleB ? fake.rules.has(ruleB.id) : false).toBe(true);
   });
 
   it('excludes STT, LLM, translator, custom OpenAI-compatible, and local companion hosts', async () => {
@@ -223,5 +223,169 @@ describe('createVodHeaderRuleService', () => {
       settingsWithSubdomainApi,
     );
     expect(parentOk).toBe(false);
+  });
+
+  it('deduplicates concurrent ensureRuleForTab calls for the same tab and host key', async () => {
+    const fake = createFakeDnr();
+    let releaseUpdate!: () => void;
+    let signalUpdateStarted!: () => void;
+    const updateStarted = new Promise<void>((resolve) => {
+      signalUpdateStarted = resolve;
+    });
+    const originalUpdate = fake.updateSpy.getMockImplementation();
+    let updateCalls = 0;
+    fake.updateSpy.mockImplementation(async (opts) => {
+      updateCalls += 1;
+      if (updateCalls === 1) {
+        signalUpdateStarted();
+        await new Promise<void>((resolve) => {
+          releaseUpdate = resolve;
+        });
+      }
+      await originalUpdate?.(opts);
+    });
+    const service = createVodHeaderRuleService({
+      dnrApi: fake.api,
+      runtimeId: 'ext-dedupe',
+      tabIdNone: -1,
+    });
+
+    const p1 = service.ensureRuleForTab(
+      4,
+      'https://cdn4.example/v.mp4',
+      'https://w.example/watch',
+      DEFAULT_SETTINGS,
+    );
+    const p2 = service.ensureRuleForTab(
+      4,
+      'https://cdn4.example/v.mp4',
+      'https://w.example/other',
+      DEFAULT_SETTINGS,
+    );
+    await updateStarted;
+    releaseUpdate();
+    const [ok1, ok2] = await Promise.all([p1, p2]);
+    expect(ok1).toBe(true);
+    expect(ok2).toBe(true);
+    expect(fake.updateSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('serializes ensureRuleForTab and clearAllRules so post-clear rules cannot be wiped or orphaned', async () => {
+    const fake = createFakeDnr();
+    let releaseFirstUpdate!: () => void;
+    let signalFirstUpdateStarted!: () => void;
+    const firstUpdateStarted = new Promise<void>((resolve) => {
+      signalFirstUpdateStarted = resolve;
+    });
+    const originalUpdate = fake.updateSpy.getMockImplementation();
+    let updateCalls = 0;
+    fake.updateSpy.mockImplementation(async (opts) => {
+      updateCalls += 1;
+      if (updateCalls === 1) {
+        signalFirstUpdateStarted();
+        await new Promise<void>((resolve) => {
+          releaseFirstUpdate = resolve;
+        });
+      }
+      await originalUpdate?.(opts);
+    });
+    const service = createVodHeaderRuleService({
+      dnrApi: fake.api,
+      runtimeId: 'ext-serialize',
+      tabIdNone: -1,
+    });
+
+    const pInstallFirst = service.ensureRuleForTab(
+      7,
+      'https://cdn-first.example/v.mp4',
+      'https://watch.example/v/1',
+      DEFAULT_SETTINGS,
+    );
+    await firstUpdateStarted;
+    const pClearAll = service.clearAllRules();
+    const pInstallAfter = service.ensureRuleForTab(
+      8,
+      'https://cdn-after.example/v.mp4',
+      'https://watch.example/v/2',
+      DEFAULT_SETTINGS,
+    );
+    releaseFirstUpdate();
+
+    const [okFirst, , okAfter] = await Promise.all([pInstallFirst, pClearAll, pInstallAfter]);
+    expect(okFirst).toBe(true);
+    expect(okAfter).toBe(true);
+    expect(fake.rules.size).toBe(1);
+    expect(Array.from(fake.rules.values())[0]?.condition.requestDomains).toEqual([
+      'cdn-after.example',
+    ]);
+
+    const updatesBeforeRepeat = fake.updateSpy.mock.calls.length;
+    const repeatOk = await service.ensureRuleForTab(
+      8,
+      'https://cdn-after.example/v.mp4',
+      'https://watch.example/v/2',
+      DEFAULT_SETTINGS,
+    );
+    expect(repeatOk).toBe(true);
+    expect(fake.updateSpy.mock.calls.length).toBe(updatesBeforeRepeat);
+  });
+
+  it('serializes concurrent ensures for different keys on the same tab in FIFO order', async () => {
+    const fake = createFakeDnr();
+    let releaseFirstUpdate!: () => void;
+    let signalFirstUpdateStarted!: () => void;
+    const firstUpdateStarted = new Promise<void>((resolve) => {
+      signalFirstUpdateStarted = resolve;
+    });
+    const originalUpdate = fake.updateSpy.getMockImplementation();
+    let updateCalls = 0;
+    fake.updateSpy.mockImplementation(async (opts) => {
+      updateCalls += 1;
+      if (updateCalls === 1) {
+        signalFirstUpdateStarted();
+        await new Promise<void>((resolve) => {
+          releaseFirstUpdate = resolve;
+        });
+      }
+      await originalUpdate?.(opts);
+    });
+    const service = createVodHeaderRuleService({
+      dnrApi: fake.api,
+      runtimeId: 'ext-order',
+      tabIdNone: -1,
+    });
+
+    const pA1 = service.ensureRuleForTab(
+      10,
+      'https://cdn-a.example/v.mp4',
+      'https://w.example/',
+      DEFAULT_SETTINGS,
+    );
+    await firstUpdateStarted;
+    const pB = service.ensureRuleForTab(
+      10,
+      'https://cdn-b.example/v.mp4',
+      'https://w.example/',
+      DEFAULT_SETTINGS,
+    );
+    const pA2 = service.ensureRuleForTab(
+      10,
+      'https://cdn-a.example/v.mp4',
+      'https://w.example/',
+      DEFAULT_SETTINGS,
+    );
+    const resolved: string[] = [];
+    void pA1.then(() => resolved.push('A1'));
+    void pB.then(() => resolved.push('B'));
+    void pA2.then(() => resolved.push('A2'));
+
+    releaseFirstUpdate();
+    await Promise.all([pA1, pB, pA2]);
+
+    expect(resolved).toEqual(['A1', 'B', 'A2']);
+    expect(fake.rules.size).toBe(1);
+    expect(Array.from(fake.rules.values())[0]?.condition.requestDomains).toEqual([
+      'cdn-a.example',
+    ]);
   });
 });

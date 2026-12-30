@@ -105,7 +105,7 @@ sequenceDiagram
 | `extension/src/core/micro-vad.ts` | Energy-valley speech segmenter with configurable pause (`320ms`), max segment (`2400ms`), `200ms` overlap, and pre-roll. |
 | `extension/src/core/hud-text-window.ts` | Adaptive character-budget sliding window keeping `stable` + `unstable` tokens cleanly readable without overflow. |
 | `extension/src/core/prompt-builder.ts` | Prompt presets, glossary enforcement (`source = target`), KV-cache-friendly static `systemPrompt`, and rolling bilingual dialogue pairs. |
-| `extension/src/providers/` | Streaming adapters (`gemini-live`, `deepgram-live`), segmented STT (`groq`/`openai`/`gemini-audio-vad`), `local-companion`, `model-fetcher`, and `translation-response-parser`. |
+| `extension/src/providers/` | Streaming adapters (`gemini-live`, `deepgram-live`), shared Gemini thinking fallback (`gemini-thinking`), segmented STT (`groq`/`openai`/`gemini-audio-vad`/`whisper-vad`), `local-companion`, `model-fetcher`, and `translation-response-parser`. |
 | `extension/src/background/` | Service Worker lifecycle controller, LRU `TranslationCache`, and `FrameArbiter`. |
 | `extension/src/offscreen/` | Offscreen audio capture page, `AudioWorklet` (`pcm-vad-worklet.js`), and in-memory WAV encoder (`wav-encoder.ts`). |
 | `companion/subpulse_companion/` | Async loopback WebSocket server wrapping `faster-whisper` + Silero VAD + hallucination guard. |

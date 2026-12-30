@@ -1,9 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createBackgroundController } from '../src/background/controller';
-import { createMemoryTranslationCache } from '../src/background/translation-cache';
+import {
+  buildTranslationCacheKey,
+  createMemoryTranslationCache,
+} from '../src/background/translation-cache';
 import { TranslatorHttpError } from '../src/providers/text-translator';
 import { DEFAULT_SETTINGS } from '../src/shared/settings';
-import type { RuntimeMessage, SubPulseSettings } from '../src/shared/types';
+import type { RuntimeMessage, SubPulseSettings, VodProcessWindowResponse } from '../src/shared/types';
 
 describe('createBackgroundController', () => {
   it('switches HUD ownership between top frame and fullscreen iframe and cleans up on tab close', async () => {
@@ -440,6 +443,63 @@ describe('createBackgroundController', () => {
     const clearResp = await controller.handleClearTranslationCache();
     expect(clearResp).toEqual({ ok: true });
     expect(await cache.size()).toBe(0);
+  });
+
+  it('returns translated items without waiting for slow persistent cache writes', async () => {
+    let releaseSetMany!: () => void;
+    const slowWrite = new Promise<void>((resolve) => {
+      releaseSetMany = resolve;
+    });
+    const setManySpy = vi.fn(async () => {
+      await slowWrite;
+    });
+    const activeSettings: SubPulseSettings = {
+      ...DEFAULT_SETTINGS,
+      keys: { ...DEFAULT_SETTINGS.keys, geminiApiKey: 'key-slow-cache' },
+    };
+    const controller = createBackgroundController({
+      loadSettings: async () => activeSettings,
+      saveSettings: async () => activeSettings,
+      sendToFrame: vi.fn(async () => {}),
+      sendToTabAll: vi.fn(async () => {}),
+      getMediaStreamId: vi.fn(async () => 'stream-slow-cache'),
+      ensureOffscreenDocument: vi.fn(async () => {}),
+      startOffscreenCapture: vi.fn(async () => ({ ok: true })),
+      stopOffscreenCapture: vi.fn(async () => {}),
+      updateOffscreenSettings: vi.fn(async () => {}),
+      setBadge: vi.fn(async () => {}),
+      translateBatch: vi.fn(async (items: readonly string[]) => items.map((s) => `VI:${s}`)),
+      translationCache: {
+        getMany: vi.fn(async () => new Map<string, string>()),
+        setMany: setManySpy,
+        clear: vi.fn(async () => {}),
+        size: vi.fn(async () => 0),
+      },
+    });
+
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        controller.handleTranslateBatch({
+          type: 'TRANSLATE_BATCH',
+          items: ['Fast line'],
+          contextLines: [],
+          sourceLang: 'en',
+          targetLang: 'vi',
+        }),
+        new Promise<'timeout'>((resolve) => {
+          timeoutId = setTimeout(() => resolve('timeout'), 50);
+        }),
+      ]);
+      expect(result).toEqual({ ok: true, translations: ['VI:Fast line'] });
+      expect(setManySpy).toHaveBeenCalledTimes(1);
+    } finally {
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId);
+      }
+      releaseSetMany();
+    }
+    await Promise.resolve();
   });
 
   it('activates fallback top frame 0 for detached WebAudio-only tabs and hands off cleanly when a child media frame mounts', async () => {
@@ -1037,6 +1097,342 @@ describe('createBackgroundController', () => {
     await controller.handleTabUrlChanged(105, 'https://www.youtube.com/watch?v=videoB');
     expect(cancelOffscreenVodSpy).toHaveBeenCalledWith(105);
   });
+
+  it('runs concurrent VOD windows on the same tab without cancelling siblings and serializes post-cancel windows', async () => {
+    const settings: SubPulseSettings = {
+      ...DEFAULT_SETTINGS,
+      experimentalVodLookahead: true,
+      keys: { ...DEFAULT_SETTINGS.keys, deepgramApiKey: 'dg-test' },
+    };
+    const cancelOffscreenVodSpy = vi.fn(async () => {});
+    const ensureRuleSpy = vi.fn(async () => true);
+    const clearRuleSpy = vi.fn(async () => {});
+    const deferreds: Array<(value: VodProcessWindowResponse) => void> = [];
+    const processOffscreenVodWindow = vi.fn(
+      () =>
+        new Promise<VodProcessWindowResponse>((resolve) => {
+          deferreds.push(resolve);
+        }),
+    );
+
+    const controller = createBackgroundController({
+      loadSettings: async () => settings,
+      saveSettings: async () => settings,
+      sendToFrame: vi.fn(async () => {}),
+      sendToTabAll: vi.fn(async () => {}),
+      getMediaStreamId: vi.fn(async () => 's'),
+      ensureOffscreenDocument: vi.fn(async () => {}),
+      startOffscreenCapture: vi.fn(async () => ({ ok: true })),
+      stopOffscreenCapture: vi.fn(async () => {}),
+      updateOffscreenSettings: vi.fn(async () => ({ ok: true })),
+      setBadge: vi.fn(async () => {}),
+      translateBatch: vi.fn(async () => []),
+      vodHeaderRules: {
+        ensureRuleForTab: ensureRuleSpy,
+        clearRuleForTab: clearRuleSpy,
+        clearAllRules: vi.fn(async () => {}),
+      },
+      isTabActive: async () => true,
+      processOffscreenVodWindow,
+      cancelOffscreenVodTab: cancelOffscreenVodSpy,
+    });
+
+    const makeReq = (jobId: string, startSec: number, endSec: number) => ({
+      jobId,
+      windowStartSec: startSec,
+      windowEndSec: endSec,
+      sourceLang: 'en',
+      source: {
+        kind: 'direct-url' as const,
+        url: 'https://cdn.example/v.mp4',
+        pageUrl: 'https://site.example/w',
+      },
+    });
+
+    const p1 = controller.handleVodProcessWindow(111, 0, makeReq('j1', 0, 5), true);
+    const p2 = controller.handleVodProcessWindow(111, 0, makeReq('j2', 5, 20), true);
+    await vi.waitFor(() => {
+      expect(processOffscreenVodWindow).toHaveBeenCalledTimes(2);
+    });
+    expect(cancelOffscreenVodSpy).not.toHaveBeenCalled();
+
+    deferreds[0]?.({ ok: true, provider: 'deepgram', cues: [] });
+    deferreds[1]?.({ ok: true, provider: 'deepgram', cues: [] });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
+
+    // A new window issued right after VOD_CANCEL_TAB must wait for cancel cleanup first
+    let releaseCancel!: () => void;
+    const waitCancel = new Promise<void>((resolve) => {
+      releaseCancel = resolve;
+    });
+    cancelOffscreenVodSpy.mockImplementationOnce(async () => {
+      await waitCancel;
+    });
+    const cancelPromise = controller.handleVodCancelTab(111, 0);
+    const p3 = controller.handleVodProcessWindow(111, 0, makeReq('j3', 0, 5), true);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(processOffscreenVodWindow).toHaveBeenCalledTimes(2);
+
+    releaseCancel();
+    await cancelPromise;
+    await vi.waitFor(() => {
+      expect(processOffscreenVodWindow).toHaveBeenCalledTimes(3);
+    });
+    deferreds[2]?.({ ok: true, provider: 'deepgram', cues: [] });
+    const r3 = await p3;
+    expect(r3.ok).toBe(true);
+  });
+
+  it('blocks new VOD jobs on the global cancel barrier until clearAllRules completes', async () => {
+    const settings: SubPulseSettings = {
+      ...DEFAULT_SETTINGS,
+      experimentalVodLookahead: true,
+      keys: { ...DEFAULT_SETTINGS.keys, deepgramApiKey: 'dg-test' },
+    };
+    let releaseClearAll!: () => void;
+    const waitClearAll = new Promise<void>((resolve) => {
+      releaseClearAll = resolve;
+    });
+    const ensureRuleSpy = vi.fn(async () => true);
+    const clearAllRulesSpy = vi.fn(async () => {
+      await waitClearAll;
+    });
+    const processOffscreenVodWindow = vi.fn(async (): Promise<VodProcessWindowResponse> => ({
+      ok: true,
+      provider: 'deepgram',
+      effectiveStartSec: 0,
+      effectiveEndSec: 5,
+      cues: [],
+    }));
+    const controller = createBackgroundController({
+      loadSettings: async () => settings,
+      saveSettings: async () => settings,
+      sendToFrame: vi.fn(async () => {}),
+      sendToTabAll: vi.fn(async () => {}),
+      getMediaStreamId: vi.fn(async () => 's'),
+      ensureOffscreenDocument: vi.fn(async () => {}),
+      startOffscreenCapture: vi.fn(async () => ({ ok: true })),
+      stopOffscreenCapture: vi.fn(async () => {}),
+      updateOffscreenSettings: vi.fn(async () => ({ ok: true })),
+      setBadge: vi.fn(async () => {}),
+      translateBatch: vi.fn(async () => []),
+      vodHeaderRules: {
+        ensureRuleForTab: ensureRuleSpy,
+        clearRuleForTab: vi.fn(async () => {}),
+        clearAllRules: clearAllRulesSpy,
+      },
+      isTabActive: async () => true,
+      processOffscreenVodWindow,
+      cancelOffscreenVodTab: vi.fn(async () => {}),
+    });
+
+    const disablePromise = controller.handleExternalSettingsUpdate({
+      ...settings,
+      experimentalVodLookahead: false,
+    });
+    const jobPromise = controller.handleVodProcessWindow(
+      201,
+      0,
+      {
+        jobId: 'j-after-barrier',
+        windowStartSec: 0,
+        windowEndSec: 5,
+        sourceLang: 'en',
+        source: {
+          kind: 'direct-url',
+          url: 'https://cdn.example/v.mp4',
+          pageUrl: 'https://site.example/w',
+        },
+      },
+      true,
+    );
+
+    await vi.waitFor(() => {
+      expect(clearAllRulesSpy).toHaveBeenCalledTimes(1);
+    });
+    for (let i = 0; i < 8; i += 1) {
+      await Promise.resolve();
+    }
+    expect(ensureRuleSpy).not.toHaveBeenCalled();
+    expect(processOffscreenVodWindow).not.toHaveBeenCalled();
+
+    releaseClearAll();
+    await disablePromise;
+    const res = await jobPromise;
+    expect(res.ok).toBe(true);
+    expect(ensureRuleSpy).toHaveBeenCalledTimes(1);
+    expect(processOffscreenVodWindow).toHaveBeenCalledTimes(1);
+  });
+
+  it('serializes stale DNR rule cleanup through the tab cancel chain before post-cancel jobs', async () => {
+    const settings: SubPulseSettings = {
+      ...DEFAULT_SETTINGS,
+      experimentalVodLookahead: true,
+      keys: { ...DEFAULT_SETTINGS.keys, deepgramApiKey: 'dg-test' },
+    };
+    let releaseEnsure!: (value: boolean) => void;
+    const ensureDeferred = new Promise<boolean>((resolve) => {
+      releaseEnsure = resolve;
+    });
+    let releaseCancel!: () => void;
+    const cancelDeferred = new Promise<void>((resolve) => {
+      releaseCancel = resolve;
+    });
+    const events: string[] = [];
+    let ensureCalls = 0;
+    const ensureRuleSpy = vi.fn(async () => {
+      ensureCalls += 1;
+      events.push(`ensure${ensureCalls}`);
+      if (ensureCalls === 1) {
+        return ensureDeferred;
+      }
+      return true;
+    });
+    const clearRuleSpy = vi.fn(async () => {
+      events.push('clear');
+    });
+    const cancelOffscreenVodTab = vi.fn(async () => {
+      events.push('cancelStart');
+      await cancelDeferred;
+      events.push('cancelDone');
+    });
+    const processOffscreenVodWindow = vi.fn(async (): Promise<VodProcessWindowResponse> => ({
+      ok: true,
+      provider: 'deepgram',
+      effectiveStartSec: 0,
+      effectiveEndSec: 5,
+      cues: [],
+    }));
+
+    const controller = createBackgroundController({
+      loadSettings: async () => settings,
+      saveSettings: async () => settings,
+      sendToFrame: vi.fn(async () => {}),
+      sendToTabAll: vi.fn(async () => {}),
+      getMediaStreamId: vi.fn(async () => 's'),
+      ensureOffscreenDocument: vi.fn(async () => {}),
+      startOffscreenCapture: vi.fn(async () => ({ ok: true })),
+      stopOffscreenCapture: vi.fn(async () => {}),
+      updateOffscreenSettings: vi.fn(async () => ({ ok: true })),
+      setBadge: vi.fn(async () => {}),
+      translateBatch: vi.fn(async () => []),
+      vodHeaderRules: {
+        ensureRuleForTab: ensureRuleSpy,
+        clearRuleForTab: clearRuleSpy,
+        clearAllRules: vi.fn(async () => {}),
+      },
+      isTabActive: async () => true,
+      processOffscreenVodWindow,
+      cancelOffscreenVodTab,
+    });
+
+    const makeReq = (jobId: string) => ({
+      jobId,
+      windowStartSec: 0,
+      windowEndSec: 5,
+      sourceLang: 'en',
+      source: {
+        kind: 'direct-url' as const,
+        url: 'https://cdn.example/v.mp4',
+        pageUrl: 'https://site.example/w',
+      },
+    });
+
+    const pOld = controller.handleVodProcessWindow(205, 0, makeReq('j-old'), true);
+    await vi.waitFor(() => {
+      expect(ensureRuleSpy).toHaveBeenCalledTimes(1);
+    });
+
+    const cancelPromise = controller.handleVodCancelTab(205, 0);
+    await vi.waitFor(() => {
+      expect(events).toContain('cancelStart');
+    });
+
+    // Complete the stale ensure while cancelOffscreen is still blocked in the cancel chain
+    releaseEnsure(true);
+    for (let i = 0; i < 6; i += 1) {
+      await Promise.resolve();
+    }
+    expect(clearRuleSpy).not.toHaveBeenCalled();
+
+    const pNew = controller.handleVodProcessWindow(205, 0, makeReq('j-new'), true);
+    for (let i = 0; i < 4; i += 1) {
+      await Promise.resolve();
+    }
+    expect(ensureRuleSpy).toHaveBeenCalledTimes(1);
+
+    releaseCancel();
+    await cancelPromise;
+    const [resOld, resNew] = await Promise.all([pOld, pNew]);
+    expect(resOld.ok).toBe(false);
+    if (!resOld.ok) {
+      expect(resOld.errorCode).toBe('CANCELLED');
+    }
+    expect(resNew.ok).toBe(true);
+    expect(events).toEqual(['ensure1', 'cancelStart', 'cancelDone', 'clear', 'clear', 'ensure2']);
+  });
+
+  it('passes frameId to offscreen and isolates identical jobIds across frames with duplicate guard', async () => {
+    const settings: SubPulseSettings = {
+      ...DEFAULT_SETTINGS,
+      experimentalVodLookahead: true,
+      keys: { ...DEFAULT_SETTINGS.keys, deepgramApiKey: 'dg-test' },
+    };
+    const deferreds = new Map<string, (resp: VodProcessWindowResponse) => void>();
+    const processOffscreenVodWindow = vi.fn(
+      (request: import('../src/shared/types').VodProcessWindowRequest) =>
+        new Promise<VodProcessWindowResponse>((resolve) => {
+          deferreds.set(`${request.frameId ?? -1}:${request.jobId}`, resolve);
+        }),
+    );
+    const cancelOffscreenVodSpy = vi.fn(async () => {});
+    const controller = createBackgroundController({
+      loadSettings: async () => settings,
+      saveSettings: async () => settings,
+      sendToFrame: vi.fn(async () => {}),
+      sendToTabAll: vi.fn(async () => {}),
+      getMediaStreamId: vi.fn(async () => 's'),
+      ensureOffscreenDocument: vi.fn(async () => {}),
+      startOffscreenCapture: vi.fn(async () => ({ ok: true })),
+      stopOffscreenCapture: vi.fn(async () => {}),
+      updateOffscreenSettings: vi.fn(async () => ({ ok: true })),
+      setBadge: vi.fn(async () => {}),
+      translateBatch: vi.fn(async () => []),
+      vodHeaderRules: {
+        ensureRuleForTab: vi.fn(async () => true),
+        clearRuleForTab: vi.fn(async () => {}),
+        clearAllRules: vi.fn(async () => {}),
+      },
+      isTabActive: async () => true,
+      processOffscreenVodWindow,
+      cancelOffscreenVodTab: cancelOffscreenVodSpy,
+    });
+    const makeReq = (startSec: number, endSec: number) => ({
+      jobId: 'vod-1',
+      windowStartSec: startSec,
+      windowEndSec: endSec,
+      sourceLang: 'en',
+      source: { kind: 'direct-url' as const, url: 'https://cdn.example/v.mp4', pageUrl: 'https://site.example/w' },
+    });
+    const p0 = controller.handleVodProcessWindow(301, 0, makeReq(0, 5), true);
+    await vi.waitFor(() => expect(processOffscreenVodWindow).toHaveBeenCalledTimes(1));
+    const p9 = controller.handleVodProcessWindow(301, 9, makeReq(5, 20), true);
+    await vi.waitFor(() => expect(processOffscreenVodWindow).toHaveBeenCalledTimes(2));
+    const dup = await controller.handleVodProcessWindow(301, 0, makeReq(0, 5), true);
+    expect(dup.ok).toBe(false);
+    if (!dup.ok) expect(dup.errorCode).toBe('CANCELLED');
+    expect(processOffscreenVodWindow.mock.calls[0]?.[0]).toMatchObject({ tabId: 301, frameId: 0, jobId: 'vod-1' });
+    expect(processOffscreenVodWindow.mock.calls[1]?.[0]).toMatchObject({ tabId: 301, frameId: 9, jobId: 'vod-1' });
+    deferreds.get('9:vod-1')?.({ ok: true, provider: 'deepgram', cues: [] });
+    expect((await p9).ok).toBe(true);
+    await controller.handleVodCancelTab(301, 9);
+    expect(cancelOffscreenVodSpy).not.toHaveBeenCalled();
+    deferreds.get('0:vod-1')?.({ ok: true, provider: 'deepgram', cues: [] });
+    expect((await p0).ok).toBe(true);
+  });
 });
 
 describe('service-worker update status and forced update check messages', () => {
@@ -1191,5 +1587,495 @@ describe('service-worker update status and forced update check messages', () => 
       }
       vi.resetModules();
     }
+  });
+
+  it('uses gemini-3.5-flash-lite as the Gemini Flash fallback model in translation cache keys when model is blank', async () => {
+    const cache = createMemoryTranslationCache(10);
+    const settings: SubPulseSettings = {
+      ...DEFAULT_SETTINGS,
+      textTranslator: 'gemini-flash',
+      geminiFlashModel: '',
+      keys: { ...DEFAULT_SETTINGS.keys, geminiApiKey: 'gm-key' },
+    };
+    const translateSpy = vi.fn(async (items: readonly string[]) =>
+      items.map((item) => `VI:${item}`),
+    );
+    const seededKey = await buildTranslationCacheKey({
+      provider: 'gemini-flash',
+      model: 'gemini-3.5-flash-lite',
+      sourceLang: 'en',
+      targetLang: 'vi',
+      promptPreset: settings.promptPreset,
+      customSystemPrompt: settings.customSystemPrompt,
+      glossaryText: settings.glossaryText,
+      pageTitle: '',
+      text: 'Hello world',
+    });
+    await cache.setMany([{ key: seededKey, value: 'Xin chào thế giới' }]);
+
+    const controller = createBackgroundController({
+      loadSettings: async () => settings,
+      saveSettings: async () => settings,
+      sendToFrame: vi.fn(async () => {}),
+      sendToTabAll: vi.fn(async () => {}),
+      getMediaStreamId: async () => 'stream-meta',
+      ensureOffscreenDocument: vi.fn(async () => {}),
+      startOffscreenCapture: vi.fn(async () => ({ ok: true })),
+      stopOffscreenCapture: vi.fn(async () => {}),
+      updateOffscreenSettings: vi.fn(async () => {}),
+      setBadge: vi.fn(async () => {}),
+      translateBatch: translateSpy,
+      translationCache: cache,
+    });
+
+    const resp = await controller.handleTranslateBatch({
+      type: 'TRANSLATE_BATCH',
+      items: ['Hello world'],
+      contextLines: [],
+      sourceLang: 'en',
+      targetLang: 'vi',
+    });
+
+    expect(resp).toEqual({ ok: true, translations: ['Xin chào thế giới'] });
+    expect(translateSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('createBackgroundController edge paths', () => {
+  type ControllerDeps = Parameters<typeof createBackgroundController>[0];
+
+  const createDeps = (overrides: Partial<ControllerDeps> = {}): ControllerDeps => ({
+    loadSettings: async () => DEFAULT_SETTINGS,
+    saveSettings: async (patch) => ({ ...DEFAULT_SETTINGS, ...patch }),
+    sendToFrame: vi.fn(async () => {}),
+    sendToTabAll: vi.fn(async () => {}),
+    getMediaStreamId: vi.fn(async () => 'stream-test'),
+    ensureOffscreenDocument: vi.fn(async () => {}),
+    startOffscreenCapture: vi.fn(async () => ({ ok: true })),
+    stopOffscreenCapture: vi.fn(async () => {}),
+    updateOffscreenSettings: vi.fn(async () => ({ ok: true })),
+    setBadge: vi.fn(async () => {}),
+    translateBatch: vi.fn(async () => []),
+    ...overrides,
+  });
+
+  const makeDirectVodRequest = (
+    jobId: string,
+    pageUrl = 'https://www.youtube.com/watch?v=abc',
+  ) => ({
+    jobId,
+    windowStartSec: 0,
+    windowEndSec: 8,
+    sourceLang: 'en',
+    source: {
+      kind: 'direct-url' as const,
+      url: 'https://cdn.example/video.mp4',
+      pageUrl,
+    },
+  });
+
+  it('rejects invalid VOD window payloads, oversized/empty MSE segments, and unconfigured runners before calling offscreen', async () => {
+    const processSpy = vi.fn(async (): Promise<VodProcessWindowResponse> => ({
+      ok: true,
+      provider: 'deepgram',
+      cues: [],
+    }));
+    const controller = createBackgroundController(
+      createDeps({ processOffscreenVodWindow: processSpy }),
+    );
+
+    const invalidTab = await controller.handleVodProcessWindow(
+      0,
+      0,
+      makeDirectVodRequest('j0'),
+      true,
+    );
+    expect(invalidTab).toEqual({
+      ok: false,
+      errorCode: 'CANCELLED',
+      error: '[SubPulse:Background] VOD job skipped for inactive or invalid tab',
+    });
+
+    for (const req of [
+      makeDirectVodRequest('   '),
+      makeDirectVodRequest('a'.repeat(129)),
+      { ...makeDirectVodRequest('j-equal'), windowStartSec: 5, windowEndSec: 5 },
+      { ...makeDirectVodRequest('j-nan'), windowStartSec: Number.NaN, windowEndSec: 8 },
+    ]) {
+      const res = await controller.handleVodProcessWindow(11, 0, req, true);
+      expect(res).toEqual({
+        ok: false,
+        errorCode: 'TRANSCRIBE_FAILED',
+        error: '[SubPulse:Background] Invalid VOD window request',
+      });
+    }
+
+    const mseCases = [
+      { initBase64: 'A'.repeat(350_000), segmentBase64: 'AAAA' },
+      { initBase64: '', segmentBase64: '' },
+      { initBase64: '', segmentBase64: 'A'.repeat(5_600_000) },
+    ];
+    for (const mse of mseCases) {
+      const res = await controller.handleVodProcessWindow(
+        11,
+        0,
+        {
+          jobId: 'j-mse-bad',
+          windowStartSec: 0,
+          windowEndSec: 8,
+          sourceLang: 'en',
+          source: {
+            kind: 'mse-segment',
+            mimeType: 'audio/mp4',
+            startSec: 0,
+            endSec: 8,
+            ...mse,
+          },
+        },
+        true,
+      );
+      expect(res).toEqual({
+        ok: false,
+        errorCode: 'CODEC_UNSUPPORTED',
+        error: '[SubPulse:Background] MSE audio payload exceeds size limits',
+      });
+    }
+    expect(processSpy).not.toHaveBeenCalled();
+
+    const unconfigured = createBackgroundController(createDeps());
+    const unconfiguredRes = await unconfigured.handleVodProcessWindow(
+      11,
+      0,
+      makeDirectVodRequest('j-no-runner'),
+      true,
+    );
+    expect(unconfiguredRes).toEqual({
+      ok: false,
+      errorCode: 'TRANSCRIBE_FAILED',
+      error: '[SubPulse:Background] Offscreen VOD runner is not configured',
+    });
+  });
+
+  it('cancels VOD jobs when lookahead is disabled, subtitles mode is active, or tab activity fails, and maps runner errors', async () => {
+    const activeSettings: SubPulseSettings = {
+      ...DEFAULT_SETTINGS,
+      experimentalVodLookahead: true,
+      enabled: true,
+      mode: 'auto',
+    };
+    const processSpy = vi.fn(async (): Promise<VodProcessWindowResponse> => ({
+      ok: true,
+      provider: 'deepgram',
+      cues: [],
+    }));
+
+    for (const settings of [
+      { ...activeSettings, experimentalVodLookahead: false },
+      { ...activeSettings, enabled: false },
+      { ...activeSettings, mode: 'subtitles' as const },
+    ]) {
+      const controller = createBackgroundController(
+        createDeps({
+          loadSettings: async () => settings,
+          processOffscreenVodWindow: processSpy,
+        }),
+      );
+      const res = await controller.handleVodProcessWindow(
+        21,
+        0,
+        makeDirectVodRequest('j-disabled'),
+        true,
+      );
+      expect(res).toEqual({
+        ok: false,
+        errorCode: 'CANCELLED',
+        error: '[SubPulse:Background] VOD Audio Lookahead is disabled or superseded',
+      });
+    }
+
+    const inactiveController = createBackgroundController(
+      createDeps({
+        loadSettings: async () => activeSettings,
+        isTabActive: vi.fn(async () => false),
+        processOffscreenVodWindow: processSpy,
+      }),
+    );
+    const inactiveRes = await inactiveController.handleVodProcessWindow(
+      21,
+      0,
+      makeDirectVodRequest('j-inactive'),
+      true,
+    );
+    expect(inactiveRes).toEqual({
+      ok: false,
+      errorCode: 'CANCELLED',
+      error: 'Tab is no longer active',
+    });
+
+    const throwingActiveController = createBackgroundController(
+      createDeps({
+        loadSettings: async () => activeSettings,
+        isTabActive: vi.fn(async () => {
+          throw new Error('tabs API unavailable');
+        }),
+        processOffscreenVodWindow: processSpy,
+      }),
+    );
+    const throwingActiveRes = await throwingActiveController.handleVodProcessWindow(
+      21,
+      0,
+      makeDirectVodRequest('j-throw-active'),
+      true,
+    );
+    expect(throwingActiveRes).toEqual({
+      ok: false,
+      errorCode: 'CANCELLED',
+      error: 'Tab is no longer active',
+    });
+    expect(processSpy).not.toHaveBeenCalled();
+
+    const errorRunner = createBackgroundController(
+      createDeps({
+        loadSettings: async () => activeSettings,
+        processOffscreenVodWindow: vi.fn(async () => {
+          throw new Error('Deepgram 503');
+        }),
+      }),
+    );
+    expect(
+      await errorRunner.handleVodProcessWindow(
+        21,
+        0,
+        makeDirectVodRequest('j-err'),
+        true,
+      ),
+    ).toEqual({
+      ok: false,
+      errorCode: 'TRANSCRIBE_FAILED',
+      error: 'Deepgram 503',
+    });
+
+    const nonErrorRunner = createBackgroundController(
+      createDeps({
+        loadSettings: async () => activeSettings,
+        processOffscreenVodWindow: vi.fn(async () => {
+          throw 'boom';
+        }),
+      }),
+    );
+    expect(
+      await nonErrorRunner.handleVodProcessWindow(
+        21,
+        0,
+        makeDirectVodRequest('j-nonerr'),
+        true,
+      ),
+    ).toEqual({
+      ok: false,
+      errorCode: 'TRANSCRIBE_FAILED',
+      error: '[SubPulse:Background] VOD window processing failed',
+    });
+  });
+
+  it('handles translation cache clearing when missing, succeeding, or rejecting', async () => {
+    const noCacheController = createBackgroundController(createDeps());
+    expect(await noCacheController.handleClearTranslationCache()).toEqual({ ok: true });
+
+    const clearSpy = vi.fn(async () => {});
+    const cacheController = createBackgroundController(
+      createDeps({
+        translationCache: {
+          getMany: vi.fn(async () => new Map<string, string>()),
+          setMany: vi.fn(async () => {}),
+          clear: clearSpy,
+          size: vi.fn(async () => 0),
+        },
+      }),
+    );
+    expect(await cacheController.handleClearTranslationCache()).toEqual({ ok: true });
+    expect(clearSpy).toHaveBeenCalledTimes(1);
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const failingController = createBackgroundController(
+        createDeps({
+          translationCache: {
+            getMany: vi.fn(async () => new Map<string, string>()),
+            setMany: vi.fn(async () => {}),
+            clear: vi.fn(async () => {
+              throw new Error('IndexedDB blocked');
+            }),
+            size: vi.fn(async () => 0),
+          },
+        }),
+      );
+      expect(await failingController.handleClearTranslationCache()).toEqual({ ok: false });
+      expect(warnSpy).toHaveBeenCalledWith(
+        '[SubPulse:Background] Translation cache clear failed',
+        expect.any(Error),
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('handles HUD visibility edge cases for missing tab, blocked injection, and hide without injection', async () => {
+    let currentSettings: SubPulseSettings = { ...DEFAULT_SETTINGS, hudVisible: false };
+    const sentToFrames: Array<{ tabId: number; frameId: number; message: RuntimeMessage }> = [];
+    const ensureTabInjected = vi.fn(async (tabId: number) =>
+      tabId === 7 ? { ok: false, error: 'Trang bị chặn' } : { ok: true },
+    );
+    const controller = createBackgroundController(
+      createDeps({
+        loadSettings: async () => currentSettings,
+        saveSettings: async (patch) => {
+          currentSettings = { ...currentSettings, ...patch };
+          return currentSettings;
+        },
+        ensureTabInjected,
+        sendToFrame: async (tabId, frameId, message) => {
+          sentToFrames.push({ tabId, frameId, message });
+        },
+      }),
+    );
+
+    const hidden = await controller.handleSetHudVisibility(12, false);
+    expect(hidden).toEqual({ ok: true, hudVisible: false });
+    expect(ensureTabInjected).not.toHaveBeenCalled();
+    expect(currentSettings.hudVisible).toBe(false);
+
+    const noTab = await controller.handleSetHudVisibility(0, true, true);
+    expect(noTab).toEqual({
+      ok: false,
+      hudVisible: true,
+      error: 'Không tìm thấy tab đang mở để hiển thị HUD.',
+    });
+    expect(currentSettings.hudVisible).toBe(true);
+    expect(ensureTabInjected).not.toHaveBeenCalled();
+
+    const blocked = await controller.handleSetHudVisibility(7, true, true);
+    expect(blocked).toEqual({
+      ok: false,
+      hudVisible: true,
+      error: 'Trang bị chặn',
+    });
+    expect(ensureTabInjected).toHaveBeenCalledWith(7);
+    expect(sentToFrames.some((entry) => entry.message.type === 'HUD_REVEAL')).toBe(false);
+  });
+
+  it('keeps VOD job alive across timestamp/hash-only YouTube URL changes and cancels on real video changes', async () => {
+    const settings: SubPulseSettings = {
+      ...DEFAULT_SETTINGS,
+      experimentalVodLookahead: true,
+    };
+    const cancelSpy = vi.fn(async () => {});
+    const controller = createBackgroundController(
+      createDeps({
+        loadSettings: async () => settings,
+        processOffscreenVodWindow: vi.fn(
+          async (): Promise<VodProcessWindowResponse> => ({
+            ok: true,
+            provider: 'deepgram',
+            cues: [],
+          }),
+        ),
+        cancelOffscreenVodTab: cancelSpy,
+      }),
+    );
+
+    await controller.handleVodProcessWindow(
+      77,
+      0,
+      makeDirectVodRequest('j-nav', 'https://www.youtube.com/watch?v=abc&t=10#hash'),
+      true,
+    );
+    await controller.handleTabUrlChanged(77, 'https://www.youtube.com/watch?v=abc&t=99#frag');
+    expect(cancelSpy).not.toHaveBeenCalled();
+
+    await controller.handleTabUrlChanged(77, 'https://www.youtube.com/watch?v=def');
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(cancelSpy).toHaveBeenCalledWith(77);
+  });
+
+  it('keeps live capture active on CONNECTION_ERROR and stops capture into SUB mode on CAPTURE_ERROR', async () => {
+    const settings: SubPulseSettings = {
+      ...DEFAULT_SETTINGS,
+      keys: { ...DEFAULT_SETTINGS.keys, geminiApiKey: 'gm-test' },
+    };
+    const stopSpy = vi.fn(async () => {});
+    const sentToFrames: Array<{ tabId: number; frameId: number; message: RuntimeMessage }> = [];
+    const badges: Array<{ tabId: number; text: string }> = [];
+    const controller = createBackgroundController(
+      createDeps({
+        loadSettings: async () => settings,
+        stopOffscreenCapture: stopSpy,
+        sendToFrame: async (tabId, frameId, message) => {
+          sentToFrames.push({ tabId, frameId, message });
+        },
+        setBadge: async (tabId, text) => {
+          badges.push({ tabId, text });
+        },
+      }),
+    );
+
+    await controller.handleFrameReport(3, 0, {
+      hasVideo: true,
+      isPlaying: true,
+      isFullscreen: false,
+      hasSubtitles: true,
+    });
+    await controller.handleStartCapture(3);
+    sentToFrames.length = 0;
+    badges.length = 0;
+
+    await controller.handleOffscreenError(3, 'CONNECTION_ERROR', 'Socket closed');
+    expect(stopSpy).not.toHaveBeenCalled();
+    expect(controller.getTabStatus(3)).toMatchObject({
+      capturing: true,
+      telemetryMode: 'RECONNECTING',
+      lastError: 'Socket closed',
+    });
+    expect(badges[badges.length - 1]).toEqual({ tabId: 3, text: 'ERR' });
+    expect(sentToFrames).toContainEqual({
+      tabId: 3,
+      frameId: 0,
+      message: {
+        type: 'HUD_SUBTITLE_EVENT',
+        payload: {
+          stableText: '',
+          unstableText: '',
+          originalText: '',
+          telemetryMode: 'RECONNECTING',
+          latencyMs: null,
+          statusMessage: 'Socket closed',
+        },
+      },
+    });
+
+    sentToFrames.length = 0;
+    badges.length = 0;
+    await controller.handleOffscreenError(3, 'CAPTURE_ERROR', 'AudioContext failed');
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+    expect(controller.getTabStatus(3)).toMatchObject({
+      capturing: false,
+      telemetryMode: 'SUB',
+      lastError: 'AudioContext failed',
+    });
+    expect(badges[badges.length - 1]).toEqual({ tabId: 3, text: 'SUB' });
+    expect(sentToFrames).toContainEqual({
+      tabId: 3,
+      frameId: 0,
+      message: {
+        type: 'HUD_SUBTITLE_EVENT',
+        payload: {
+          stableText: '',
+          unstableText: '',
+          originalText: '',
+          telemetryMode: 'SUB',
+          latencyMs: null,
+          statusMessage: 'AudioContext failed',
+        },
+      },
+    });
   });
 });

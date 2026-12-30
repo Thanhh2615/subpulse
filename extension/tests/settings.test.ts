@@ -1,8 +1,17 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_SETTINGS,
+  SETTINGS_STORAGE_KEY,
+  areSettingsEqual,
+  coerceMultilineText,
+  coerceNumber,
   hasConfiguredAudioKey,
+  hasVodTranscriberKey,
+  hexToRgba,
+  loadSettings,
+  normalizeHexColor,
   sanitizeSettings,
+  saveSettings,
   shouldInvalidateTranslationCache,
   toContentSettingsSnapshot,
 } from '../src/shared/settings';
@@ -260,5 +269,142 @@ describe('sanitizeSettings', () => {
     );
     expect(dgSnap.vodTranscribeReady).toBe(true);
     expect(JSON.stringify(dgSnap)).not.toContain('dg-secret-never-leak');
+  });
+
+  it('defaults Gemini Flash to gemini-3.5-flash-lite and migrates legacy gemini-2.5-flash while preserving custom models', () => {
+    expect(DEFAULT_SETTINGS.geminiFlashModel).toBe('gemini-3.5-flash-lite');
+    expect(sanitizeSettings({}).geminiFlashModel).toBe('gemini-3.5-flash-lite');
+    expect(sanitizeSettings({ geminiFlashModel: '   ' }).geminiFlashModel).toBe(
+      'gemini-3.5-flash-lite',
+    );
+    expect(sanitizeSettings({ geminiFlashModel: 'gemini-2.5-flash' }).geminiFlashModel).toBe(
+      'gemini-3.5-flash-lite',
+    );
+    expect(
+      sanitizeSettings({ geminiFlashModel: '  models/gemini-2.5-flash  ' }).geminiFlashModel,
+    ).toBe('gemini-3.5-flash-lite');
+    expect(
+      sanitizeSettings({ geminiFlashModel: 'gemini-3.5-flash-lite' }).geminiFlashModel,
+    ).toBe('gemini-3.5-flash-lite');
+    expect(sanitizeSettings({ geminiFlashModel: 'gemini-2.5-pro' }).geminiFlashModel).toBe(
+      'gemini-2.5-pro',
+    );
+    expect(sanitizeSettings({ geminiFlashModel: 'custom/model-v1' }).geminiFlashModel).toBe(
+      'custom/model-v1',
+    );
+
+    const legacySnapshot = toContentSettingsSnapshot(
+      sanitizeSettings({ geminiFlashModel: 'gemini-2.5-flash' }),
+    );
+    expect(legacySnapshot.settings.geminiFlashModel).toBe('gemini-3.5-flash-lite');
+
+    const aqStyleKey = 'AQ.TestPlaceholderKey_0123456789abcdefghijklmnopqrstuvwxyz';
+    const aqSettings = sanitizeSettings({
+      keys: { geminiApiKey: `  ${aqStyleKey}  ` },
+    });
+    expect(aqSettings.keys.geminiApiKey).toBe(aqStyleKey);
+    expect(aqSettings.keys.geminiApiKey.length).toBeGreaterThan(50);
+  });
+
+  it('evaluates VOD transcriber readiness across Deepgram/Groq/OpenAI keys and detects settings differences', () => {
+    const base = sanitizeSettings({});
+    expect(hasVodTranscriberKey(base)).toBe(false);
+    expect(hasVodTranscriberKey(sanitizeSettings({ keys: { groqApiKey: 'gsk-test' } }))).toBe(true);
+    expect(hasVodTranscriberKey(sanitizeSettings({ keys: { openaiApiKey: 'sk-test' } }))).toBe(true);
+    expect(hasVodTranscriberKey(sanitizeSettings({ keys: { geminiApiKey: 'gm-test' } }))).toBe(false);
+
+    expect(hasConfiguredAudioKey(sanitizeSettings({ audioProvider: 'gemini-audio-vad', keys: { geminiApiKey: 'gm' } }))).toBe(true);
+    expect(hasConfiguredAudioKey(sanitizeSettings({ audioProvider: 'local-companion', keys: { localToken: 'tok' } }))).toBe(true);
+    expect(hasConfiguredAudioKey(sanitizeSettings({ audioProvider: 'groq-whisper', keys: { groqApiKey: '' } }))).toBe(false);
+
+    expect(areSettingsEqual(base, sanitizeSettings({}))).toBe(true);
+    expect(areSettingsEqual(base, { ...base, geminiFlashModel: 'gemini-2.5-pro' })).toBe(false);
+    expect(areSettingsEqual(base, { ...base, keys: { ...base.keys, deepgramApiKey: 'dg' } })).toBe(
+      false,
+    );
+  });
+});
+
+describe('settings helpers and persistence', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('coerces numeric and multiline helpers at boundaries and converts hex colors to rgba', () => {
+    expect(coerceNumber('', 22, 10, 30)).toBe(22);
+    expect(coerceNumber('   ', 22, 10, 30)).toBe(22);
+    expect(coerceNumber(true, 22, 10, 30)).toBe(22);
+    expect(coerceNumber(null, 22, 10, 30)).toBe(22);
+    expect(coerceNumber(undefined, 22, 10, 30)).toBe(22);
+    expect(coerceNumber(Number.POSITIVE_INFINITY, 22, 10, 30)).toBe(22);
+    expect(coerceNumber(' 3.456 ', 1, 0, 10)).toBe(3.46);
+    expect(coerceNumber('17.8', 1, 0, 10, true)).toBe(10);
+    expect(coerceNumber('-2.6', 1, 0, 10, true)).toBe(0);
+    expect(coerceNumber('3.6', 1, 0, 10, true)).toBe(4);
+
+    expect(normalizeHexColor('#ABCDEF', '#000000')).toBe('#abcdef');
+    expect(normalizeHexColor(123, '#000000')).toBe('#000000');
+    expect(normalizeHexColor('#12345', '#000000')).toBe('#000000');
+    expect(hexToRgba('#ff7a00', 0.5)).toBe('rgba(255, 122, 0, 0.5)');
+    expect(hexToRgba('2dd4bf', 1)).toBe('rgba(45, 212, 191, 1)');
+    expect(hexToRgba('not-a-color', 0.78)).toBe('rgba(45, 212, 191, 0.78)');
+
+    expect(coerceMultilineText('line1\r\nline2\rline3\u0000\u007f\ttab', 'fallback', 50)).toBe(
+      'line1\nline2\nline3\ttab',
+    );
+    expect(coerceMultilineText('  abcdef  ', 'fallback', 3)).toBe('abc');
+    expect(coerceMultilineText(42, 'fallback', 10)).toBe('fallback');
+  });
+
+  it('loadSettings migrates persisted legacy Gemini Flash and saveSettings merges partial keys and shortcuts', async () => {
+    const stored: Record<string, unknown> = {
+      [SETTINGS_STORAGE_KEY]: {
+        geminiFlashModel: 'gemini-2.5-flash',
+        audioProvider: 'deepgram-live',
+        targetLang: 'ja',
+        keys: {
+          deepgramApiKey: 'dg-existing',
+          geminiApiKey: 'gm-existing',
+        },
+        shortcuts: {
+          toggleTranslation: 'ctrl+alt+t',
+        },
+      },
+    };
+    const getSpy = vi.fn(async (key: string) => ({ [key]: stored[key] }));
+    const setSpy = vi.fn(async (patch: Record<string, unknown>) => {
+      Object.assign(stored, patch);
+    });
+    vi.stubGlobal('chrome', {
+      storage: {
+        local: { get: getSpy, set: setSpy },
+      },
+    });
+
+    const loaded = await loadSettings();
+    expect(loaded.geminiFlashModel).toBe('gemini-3.5-flash-lite');
+    expect(loaded.audioProvider).toBe('deepgram-live');
+    expect(loaded.targetLang).toBe('ja');
+    expect(loaded.keys.deepgramApiKey).toBe('dg-existing');
+    expect(loaded.shortcuts.toggleTranslation).toBe('Ctrl+Alt+T');
+
+    const saved = await saveSettings({
+      targetLang: 'en',
+      keys: { deepgramApiKey: 'dg-updated' },
+      shortcuts: { toggleBilingual: 'alt+shift+b' },
+    });
+    expect(saved.targetLang).toBe('en');
+    expect(saved.geminiFlashModel).toBe('gemini-3.5-flash-lite');
+    expect(saved.keys.deepgramApiKey).toBe('dg-updated');
+    expect(saved.keys.geminiApiKey).toBe('gm-existing');
+    expect(saved.shortcuts).toEqual({
+      toggleTranslation: 'Ctrl+Alt+T',
+      toggleBilingual: 'Alt+Shift+B',
+      toggleHud: 'Alt+H',
+      toggleLock: 'Alt+L',
+    });
+    expect(getSpy).toHaveBeenCalledWith(SETTINGS_STORAGE_KEY);
+    expect(setSpy).toHaveBeenCalledWith({ [SETTINGS_STORAGE_KEY]: saved });
+    expect(stored[SETTINGS_STORAGE_KEY]).toEqual(saved);
   });
 });

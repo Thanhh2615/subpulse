@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { VadSegment } from '../src/core/micro-vad';
+import { clearGeminiThinkingCache } from '../src/providers/gemini-thinking';
 import { createGeminiAudioVadAdapter } from '../src/providers/gemini-audio-vad';
 import type { ProviderEvent } from '../src/providers/types';
 
@@ -13,6 +14,9 @@ function makeSegment(capturedAtMs: number, sampleCount = 1600): VadSegment {
 }
 
 describe('createGeminiAudioVadAdapter', () => {
+  beforeEach(() => {
+    clearGeminiThinkingCache();
+  });
   it('emits AUTH_REQUIRED when geminiApiKey is missing', async () => {
     const events: ProviderEvent[] = [];
     const adapter = createGeminiAudioVadAdapter({
@@ -293,6 +297,59 @@ describe('createGeminiAudioVadAdapter', () => {
     await adapter20.connect({ onEvent: (e) => events20.push(e) });
     await adapter20.processVadSegment?.(makeSegment(300, 800));
     expect(capturedGenConfigs[2]).not.toHaveProperty('thinkingConfig');
+  });
+
+  it('uses seeded thinkingBudget 1 for gemini-3.5-flash-lite audio VAD on cold start without HTTP 400 probe', async () => {
+    const events: ProviderEvent[] = [];
+    const budgets: Array<number | undefined> = [];
+    const fetchMock = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        generationConfig?: { thinkingConfig?: { thinkingBudget?: number } };
+      };
+      budgets.push(body.generationConfig?.thinkingConfig?.thinkingBudget);
+      if (body.generationConfig?.thinkingConfig?.thinkingBudget !== 1) {
+        return new Response(
+          JSON.stringify({
+            error: { code: 400, message: 'Request contains an invalid argument.' },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  {
+                    text: '{"original":"Move now","translated":"Di chuyển ngay"}',
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+
+    const adapter = createGeminiAudioVadAdapter({
+      apiKey: 'gm-audio-key',
+      model: 'gemini-3.5-flash-lite',
+      sourceLang: 'en',
+      targetLang: 'vi',
+      fetchImpl: fetchMock,
+    });
+    await adapter.connect({ onEvent: (e) => events.push(e) });
+    await adapter.processVadSegment?.(makeSegment(100, 800));
+    expect(
+      events.some((e) => e.kind === 'final' && e.translatedText === 'Di chuyển ngay'),
+    ).toBe(true);
+    expect(budgets).toEqual([1]);
+
+    await adapter.processVadSegment?.(makeSegment(200, 800));
+    expect(budgets).toEqual([1, 1]);
   });
 
   it('preserves valid multi-word translation when original CJK utterance is a single character', async () => {

@@ -1,6 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createMediaObserver } from '../src/content/media-observer';
 
+function makeVideoFrameMetadata(mediaTime: number): VideoFrameCallbackMetadata {
+  return {
+    expectedDisplayTime: 0,
+    height: 450,
+    mediaTime,
+    presentationTime: 0,
+    presentedFrames: 1,
+    width: 800,
+  };
+}
+
 describe('createMediaObserver', () => {
   afterEach(() => {
     document.body.innerHTML = '';
@@ -854,5 +865,128 @@ describe('createMediaObserver', () => {
     const countAfterDispose = mediaChanges.length;
     video.dispatchEvent(new Event('durationchange'));
     expect(mediaChanges.length).toBe(countAfterDispose);
+  });
+
+  it('syncs onTimeUpdate via requestVideoFrameCallback while playing and cancels on pause, ended, emptied, and dispose', async () => {
+    const timeUpdates: number[] = [];
+    let paused = false;
+    let ended = false;
+    let nextHandle = 1;
+    const pendingCallbacks = new Map<number, VideoFrameRequestCallback>();
+    const cancelledHandles: number[] = [];
+
+    const video = document.createElement('video');
+    Object.defineProperty(video, 'paused', { get: () => paused, configurable: true });
+    Object.defineProperty(video, 'ended', { get: () => ended, configurable: true });
+    Object.defineProperty(video, 'currentTime', {
+      value: 1,
+      writable: true,
+      configurable: true,
+    });
+    vi.spyOn(video, 'getBoundingClientRect').mockReturnValue({
+      width: 800,
+      height: 450,
+      top: 0,
+      left: 0,
+      right: 800,
+      bottom: 450,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    const requestVideoFrameCallbackSpy = vi.fn((cb: VideoFrameRequestCallback): number => {
+      const handle = nextHandle;
+      nextHandle += 1;
+      pendingCallbacks.set(handle, (now, metadata) => {
+        pendingCallbacks.delete(handle);
+        cb(now, metadata);
+      });
+      return handle;
+    });
+    const cancelVideoFrameCallbackSpy = vi.fn((handle: number): void => {
+      cancelledHandles.push(handle);
+      pendingCallbacks.delete(handle);
+    });
+    Object.defineProperty(video, 'requestVideoFrameCallback', {
+      value: requestVideoFrameCallbackSpy,
+      configurable: true,
+    });
+    Object.defineProperty(video, 'cancelVideoFrameCallback', {
+      value: cancelVideoFrameCallbackSpy,
+      configurable: true,
+    });
+    document.body.appendChild(video);
+
+    const observer = createMediaObserver({
+      onStateChange: () => {},
+      onCuesDiscovered: () => {},
+      onTimeUpdate: (sec) => timeUpdates.push(sec),
+      onSeeked: () => {},
+    });
+
+    observer.start();
+
+    // Attaching an already-playing video immediately starts the frame callback loop
+    expect(requestVideoFrameCallbackSpy).toHaveBeenCalledTimes(1);
+    expect(pendingCallbacks.size).toBe(1);
+    const firstEntry = [...pendingCallbacks.entries()][0];
+    expect(firstEntry).toBeDefined();
+    const firstHandle = firstEntry?.[0] ?? -1;
+    const firstCb = firstEntry?.[1];
+
+    // Invoking the presented-frame callback emits exact mediaTime and requeues next frame
+    firstCb?.(100, makeVideoFrameMetadata(7.3));
+    expect(timeUpdates).toContain(7.3);
+    expect(requestVideoFrameCallbackSpy).toHaveBeenCalledTimes(2);
+    expect(pendingCallbacks.has(firstHandle)).toBe(false);
+    const secondEntry = [...pendingCallbacks.entries()][0];
+    const secondHandle = secondEntry?.[0] ?? -1;
+    const secondCb = secondEntry?.[1];
+
+    // Pausing cancels the pending frame callback and stops the loop
+    paused = true;
+    video.dispatchEvent(new Event('pause'));
+    expect(cancelVideoFrameCallbackSpy).toHaveBeenCalledWith(secondHandle);
+
+    // Stale callback firing after pause must not emit or requeue
+    secondCb?.(120, makeVideoFrameMetadata(8.0));
+    expect(timeUpdates).not.toContain(8.0);
+    expect(requestVideoFrameCallbackSpy).toHaveBeenCalledTimes(2);
+
+    // Resuming restarts the frame callback loop
+    paused = false;
+    video.dispatchEvent(new Event('play'));
+    expect(requestVideoFrameCallbackSpy).toHaveBeenCalledTimes(3);
+    const thirdEntry = [...pendingCallbacks.entries()][0];
+    const thirdCb = thirdEntry?.[1];
+    thirdCb?.(140, makeVideoFrameMetadata(9.25));
+    expect(timeUpdates).toContain(9.25);
+
+    // Ended event stops the loop and cancels pending callback
+    const fourthEntry = [...pendingCallbacks.entries()][0];
+    const fourthHandle = fourthEntry?.[0] ?? -1;
+    ended = true;
+    video.dispatchEvent(new Event('ended'));
+    expect(cancelVideoFrameCallbackSpy).toHaveBeenCalledWith(fourthHandle);
+
+    // Emptied event also cancels any pending loop when playing
+    ended = false;
+    paused = false;
+    video.dispatchEvent(new Event('play'));
+    const fifthEntry = [...pendingCallbacks.entries()][0];
+    const fifthHandle = fifthEntry?.[0] ?? -1;
+    video.dispatchEvent(new Event('emptied'));
+    expect(cancelVideoFrameCallbackSpy).toHaveBeenCalledWith(fifthHandle);
+
+    // Dispose cancels active loop and suppresses late callbacks
+    video.dispatchEvent(new Event('play'));
+    const sixthEntry = [...pendingCallbacks.entries()][0];
+    const sixthHandle = sixthEntry?.[0] ?? -1;
+    const sixthCb = sixthEntry?.[1];
+    observer.dispose();
+    expect(cancelVideoFrameCallbackSpy).toHaveBeenCalledWith(sixthHandle);
+    const countBeforeLate = timeUpdates.length;
+    sixthCb?.(200, makeVideoFrameMetadata(12.0));
+    expect(timeUpdates).toHaveLength(countBeforeLate);
   });
 });

@@ -579,4 +579,427 @@ describe('createLookaheadScheduler', () => {
     expect(translateBatch).toHaveBeenCalledTimes(2);
     scheduler.dispose();
   });
+
+  it('mergeCues preserves in-flight batches when earlier VOD cues are inserted out of order', async () => {
+    const deferreds: Array<ReturnType<typeof makeDeferred<string[]>>> = [];
+    const calls: Array<{ items: readonly string[]; signal: AbortSignal }> = [];
+    const translateBatch = vi.fn(
+      (items: readonly string[], _ctx: readonly string[], signal: AbortSignal) => {
+        calls.push({ items: [...items], signal });
+        const d = makeDeferred<string[]>();
+        deferreds.push(d);
+        return d.promise;
+      },
+    );
+    const scheduler = createLookaheadScheduler({
+      translateBatch,
+      lookaheadSeconds: 30,
+      batchSize: 2,
+      contextSize: 1,
+      maxConcurrency: 2,
+    });
+
+    // Window 2 arrives first [5..20]
+    scheduler.setCues(
+      [
+        { startSec: 5, endSec: 9, text: 'Win2 A' },
+        { startSec: 9, endSec: 12, text: 'Win2 B' },
+      ],
+      6,
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.signal.aborted).toBe(false);
+
+    // Window 1 arrives late with earlier cues inserted before existing ones
+    scheduler.mergeCues(
+      [
+        { startSec: 0, endSec: 4, text: 'Win1 A' },
+        { startSec: 5, endSec: 9, text: 'Win2 A' },
+        { startSec: 9, endSec: 12, text: 'Win2 B' },
+      ],
+      2,
+    );
+
+    expect(calls[0]?.signal.aborted).toBe(false);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.items).toEqual(['Win1 A']);
+
+    // Resolve out of order; both batches map to their cues by stable key
+    deferreds[0]?.resolve(['VI:Win2 A', 'VI:Win2 B']);
+    deferreds[1]?.resolve(['VI:Win1 A']);
+    await vi.waitFor(() => {
+      expect(scheduler.updatePlaybackTime(2)?.translatedText).toBe('VI:Win1 A');
+      expect(scheduler.updatePlaybackTime(6)?.translatedText).toBe('VI:Win2 A');
+    });
+    expect(scheduler.updatePlaybackTime(10)?.translatedText).toBe('VI:Win2 B');
+    expect(translateBatch).toHaveBeenCalledTimes(2);
+    scheduler.dispose();
+  });
+
+  it('mergeCues falls back to full replacement and aborts in-flight work when an existing cue disappears', async () => {
+    const deferreds: Array<ReturnType<typeof makeDeferred<string[]>>> = [];
+    const calls: Array<{ items: readonly string[]; signal: AbortSignal }> = [];
+    const translateBatch = vi.fn(
+      (items: readonly string[], _ctx: readonly string[], signal: AbortSignal) => {
+        calls.push({ items: [...items], signal });
+        const d = makeDeferred<string[]>();
+        deferreds.push(d);
+        return d.promise;
+      },
+    );
+    const scheduler = createLookaheadScheduler({
+      translateBatch,
+      lookaheadSeconds: 30,
+      batchSize: 2,
+      contextSize: 1,
+      maxConcurrency: 2,
+    });
+
+    scheduler.setCues(
+      [
+        { startSec: 0, endSec: 3, text: 'Keep' },
+        { startSec: 4, endSec: 7, text: 'Drop' },
+      ],
+      0,
+    );
+    expect(calls).toHaveLength(1);
+
+    scheduler.mergeCues(
+      [
+        { startSec: 0, endSec: 3, text: 'Keep' },
+        { startSec: 8, endSec: 10, text: 'Replacement' },
+      ],
+      0,
+    );
+    expect(calls[0]?.signal.aborted).toBe(true);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.items).toEqual(['Keep', 'Replacement']);
+
+    deferreds[1]?.resolve(['VI:Keep', 'VI:Replacement']);
+    await vi.waitFor(() => {
+      expect(scheduler.updatePlaybackTime(0)?.translatedText).toBe('VI:Keep');
+    });
+    scheduler.dispose();
+  });
+
+  it('preserves active Retry-After cooldown when a concurrent sibling batch succeeds', async () => {
+    let now = 10_000;
+    const deferreds: Array<ReturnType<typeof makeDeferred<string[]>>> = [];
+    const onError = vi.fn();
+    const translateBatch = vi.fn(() => {
+      const d = makeDeferred<string[]>();
+      deferreds.push(d);
+      return d.promise;
+    });
+
+    const scheduler = createLookaheadScheduler({
+      translateBatch,
+      lookaheadSeconds: 30,
+      batchSize: 2,
+      contextSize: 0,
+      maxConcurrency: 2,
+      baseErrorBackoffMs: 2000,
+      nowMs: () => now,
+      onError,
+    });
+
+    scheduler.setCues(buildCues(), 0);
+    expect(translateBatch).toHaveBeenCalledTimes(2);
+
+    deferreds[0]?.reject(
+      Object.assign(new Error('[SubPulse:GeminiFlash] HTTP 429'), { retryAfterMs: 7500 }),
+    );
+    await vi.waitFor(() => {
+      expect(onError).toHaveBeenCalledTimes(1);
+    });
+
+    // Sibling batch succeeds 1s later while the 7.5s Retry-After cooldown is still active
+    now = 11_000;
+    deferreds[1]?.resolve(['VI:Cue 2', 'VI:Cue 3']);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(translateBatch).toHaveBeenCalledTimes(2);
+
+    now = 12_000;
+    scheduler.updatePlaybackTime(5);
+    await Promise.resolve();
+    expect(translateBatch).toHaveBeenCalledTimes(2);
+
+    // Once the Retry-After cooldown expires, scheduling resumes
+    now = 17_500;
+    scheduler.updatePlaybackTime(9);
+    expect(translateBatch.mock.calls.length).toBeGreaterThan(2);
+    scheduler.dispose();
+  });
+
+  it('deduplicates identical startSec+text cues with different endSec inside the same batch', async () => {
+    const translateBatch = vi.fn(async (items: readonly string[]) => items.map((s) => `VI:${s}`));
+    const scheduler = createLookaheadScheduler({
+      translateBatch,
+      lookaheadSeconds: 30,
+      batchSize: 8,
+      contextSize: 0,
+    });
+    scheduler.setCues(
+      [
+        { startSec: 1, endSec: 3, text: 'Hello' },
+        { startSec: 1, endSec: 4, text: 'Hello' },
+      ],
+      0,
+    );
+    expect(translateBatch).toHaveBeenCalledTimes(1);
+    expect(translateBatch.mock.calls[0]?.[0]).toEqual(['Hello']);
+    scheduler.dispose();
+  });
+
+  it('allows VOD-scoped maxConcurrency override on contextSize > 0 and resets to auto concurrency when cleared', async () => {
+    const cues: SubtitleCue[] = Array.from({ length: 6 }, (_, i) => ({
+      startSec: i * 4,
+      endSec: i * 4 + 3,
+      text: `Cue ${i}`,
+    }));
+    const deferreds: Array<ReturnType<typeof makeDeferred<string[]>>> = [];
+    const calls: Array<{ readonly items: readonly string[]; readonly signal: AbortSignal }> = [];
+
+    const translateBatch = vi.fn(
+      (items: readonly string[], _ctx: readonly string[], signal: AbortSignal) => {
+        calls.push({ items: [...items], signal });
+        const d = makeDeferred<string[]>();
+        deferreds.push(d);
+        return d.promise;
+      },
+    );
+
+    const scheduler = createLookaheadScheduler({
+      translateBatch,
+      lookaheadSeconds: 30,
+      batchSize: 2,
+      contextSize: 4,
+    });
+
+    scheduler.setCues(cues, 0);
+    expect(translateBatch).toHaveBeenCalledTimes(1);
+    expect(calls[0]?.items).toEqual(['Cue 0', 'Cue 1']);
+    expect(calls[0]?.signal.aborted).toBe(false);
+
+    scheduler.updateConfig({ maxConcurrency: 2 });
+    expect(translateBatch).toHaveBeenCalledTimes(2);
+    expect(calls[1]?.items).toEqual(['Cue 2', 'Cue 3']);
+    expect(calls[0]?.signal.aborted).toBe(false);
+    expect(calls[1]?.signal.aborted).toBe(false);
+
+    scheduler.updateConfig({ maxConcurrency: null });
+    expect(calls[0]?.signal.aborted).toBe(false);
+    expect(calls[1]?.signal.aborted).toBe(false);
+
+    // Clearing the override restores auto concurrency (1 when contextSize > 0): resolving
+    // one of two in-flight batches must not dispatch a third while the sibling is pending.
+    deferreds[0]?.resolve(['VI:Cue 0', 'VI:Cue 1']);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(translateBatch).toHaveBeenCalledTimes(2);
+
+    deferreds[1]?.resolve(['VI:Cue 2', 'VI:Cue 3']);
+    await vi.waitFor(() => {
+      expect(translateBatch).toHaveBeenCalledTimes(3);
+    });
+    expect(calls[2]?.items).toEqual(['Cue 4', 'Cue 5']);
+
+    deferreds[2]?.resolve(['VI:Cue 4', 'VI:Cue 5']);
+    await vi.waitFor(() => {
+      expect(scheduler.updatePlaybackTime(20)?.translatedText).toBe('VI:Cue 5');
+    });
+    scheduler.dispose();
+  });
+
+  it('clamps non-positive maxConcurrency overrides to a single active batch', async () => {
+    const cues: SubtitleCue[] = Array.from({ length: 6 }, (_, i) => ({
+      startSec: i * 4,
+      endSec: i * 4 + 3,
+      text: `Cue ${i}`,
+    }));
+    const deferreds: Array<ReturnType<typeof makeDeferred<string[]>>> = [];
+    const translateBatch = vi.fn(() => {
+      const d = makeDeferred<string[]>();
+      deferreds.push(d);
+      return d.promise;
+    });
+
+    const scheduler = createLookaheadScheduler({
+      translateBatch,
+      lookaheadSeconds: 30,
+      batchSize: 2,
+      contextSize: 0,
+    });
+
+    scheduler.updateConfig({ maxConcurrency: 0 });
+    scheduler.setCues(cues, 0);
+    expect(translateBatch).toHaveBeenCalledTimes(1);
+
+    scheduler.updateConfig({ maxConcurrency: -4 });
+    deferreds[0]?.resolve(['VI:Cue 0', 'VI:Cue 1']);
+    await vi.waitFor(() => {
+      expect(translateBatch).toHaveBeenCalledTimes(2);
+    });
+
+    deferreds[1]?.resolve(['VI:Cue 2', 'VI:Cue 3']);
+    await vi.waitFor(() => {
+      expect(translateBatch).toHaveBeenCalledTimes(3);
+    });
+    scheduler.dispose();
+  });
+
+  it('clamps zero and negative constructor maxConcurrency and ignores non-finite overrides', async () => {
+    const cues: SubtitleCue[] = Array.from({ length: 6 }, (_, i) => ({
+      startSec: i * 4,
+      endSec: i * 4 + 3,
+      text: `Cue ${i}`,
+    }));
+
+    const zeroDeferreds: Array<ReturnType<typeof makeDeferred<string[]>>> = [];
+    const zeroScheduler = createLookaheadScheduler({
+      translateBatch: vi.fn(() => {
+        const d = makeDeferred<string[]>();
+        zeroDeferreds.push(d);
+        return d.promise;
+      }),
+      lookaheadSeconds: 30,
+      batchSize: 2,
+      contextSize: 0,
+      maxConcurrency: 0,
+    });
+    zeroScheduler.setCues(cues, 0);
+    expect(zeroDeferreds).toHaveLength(1);
+    zeroScheduler.updateConfig({ maxConcurrency: Number.NaN });
+    expect(zeroDeferreds).toHaveLength(1);
+    zeroDeferreds[0]?.resolve(['VI:Cue 0', 'VI:Cue 1']);
+    await vi.waitFor(() => {
+      expect(zeroDeferreds).toHaveLength(2);
+    });
+    expect(zeroDeferreds).toHaveLength(2);
+    zeroScheduler.dispose();
+
+    const negativeBatch = vi.fn(() => makeDeferred<string[]>().promise);
+    const negativeScheduler = createLookaheadScheduler({
+      translateBatch: negativeBatch,
+      lookaheadSeconds: 30,
+      batchSize: 2,
+      contextSize: 0,
+      maxConcurrency: -3,
+    });
+    negativeScheduler.setCues(cues, 0);
+    expect(negativeBatch).toHaveBeenCalledTimes(1);
+    negativeScheduler.dispose();
+
+    for (const nonFinite of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      const autoBatch = vi.fn(() => makeDeferred<string[]>().promise);
+      const autoScheduler = createLookaheadScheduler({
+        translateBatch: autoBatch,
+        lookaheadSeconds: 30,
+        batchSize: 2,
+        contextSize: 0,
+        maxConcurrency: nonFinite,
+      });
+      autoScheduler.setCues(cues, 0);
+      expect(autoBatch).toHaveBeenCalledTimes(2);
+      autoScheduler.dispose();
+    }
+  });
+
+  it('ignores updateConfig after dispose without scheduling new batches', () => {
+    const signals: AbortSignal[] = [];
+    const translateBatch = vi.fn(
+      (_items: readonly string[], _ctx: readonly string[], signal: AbortSignal) => {
+        signals.push(signal);
+        return makeDeferred<string[]>().promise;
+      },
+    );
+    const scheduler = createLookaheadScheduler({
+      translateBatch,
+      lookaheadSeconds: 30,
+      batchSize: 2,
+      contextSize: 4,
+    });
+    scheduler.setCues(
+      Array.from({ length: 6 }, (_, i) => ({
+        startSec: i * 4,
+        endSec: i * 4 + 3,
+        text: `Cue ${i}`,
+      })),
+      0,
+    );
+    expect(translateBatch).toHaveBeenCalledTimes(1);
+
+    scheduler.dispose();
+    expect(signals[0]?.aborted).toBe(true);
+
+    scheduler.updateConfig({ maxConcurrency: 2, contextSize: 0, lookaheadSeconds: 90 });
+    expect(translateBatch).toHaveBeenCalledTimes(1);
+    expect(scheduler.updatePlaybackTime(2)).toBeNull();
+    expect(scheduler.onSeek(1)).toBeNull();
+  });
+
+  it('blocks newly increased concurrency while Retry-After cooldown is active', async () => {
+    let now = 10_000;
+    const onError = vi.fn();
+    const deferreds: Array<ReturnType<typeof makeDeferred<string[]>>> = [];
+    const itemsSeen: string[][] = [];
+    const translateBatch = vi.fn((items: readonly string[]) => {
+      itemsSeen.push([...items]);
+      if (itemsSeen.length === 1) {
+        return Promise.reject(
+          Object.assign(new Error('[SubPulse:GeminiFlash] HTTP 429'), {
+            retryAfterMs: 7500,
+          }),
+        );
+      }
+      const d = makeDeferred<string[]>();
+      deferreds.push(d);
+      return d.promise;
+    });
+
+    const scheduler = createLookaheadScheduler({
+      translateBatch,
+      lookaheadSeconds: 30,
+      batchSize: 2,
+      contextSize: 4,
+      baseErrorBackoffMs: 2000,
+      nowMs: () => now,
+      onError,
+    });
+    scheduler.setCues(
+      Array.from({ length: 6 }, (_, i) => ({
+        startSec: i * 4,
+        endSec: i * 4 + 3,
+        text: `Cue ${i}`,
+      })),
+      1,
+    );
+
+    await vi.waitFor(() => {
+      expect(onError).toHaveBeenCalledTimes(1);
+    });
+    expect(translateBatch).toHaveBeenCalledTimes(1);
+
+    now = 11_000;
+    scheduler.updateConfig({ maxConcurrency: 2 });
+    await Promise.resolve();
+    expect(translateBatch).toHaveBeenCalledTimes(1);
+
+    now = 17_499;
+    scheduler.updatePlaybackTime(1.5);
+    await Promise.resolve();
+    expect(translateBatch).toHaveBeenCalledTimes(1);
+
+    now = 17_500;
+    scheduler.updatePlaybackTime(2);
+    expect(translateBatch).toHaveBeenCalledTimes(3);
+    expect(itemsSeen[1]).toEqual(['Cue 0', 'Cue 1']);
+    expect(itemsSeen[2]).toEqual(['Cue 2', 'Cue 3']);
+    scheduler.dispose();
+  });
 });

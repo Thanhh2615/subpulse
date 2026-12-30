@@ -119,6 +119,7 @@ export type VodDecodeErrorCode =
   | 'CODEC_UNSUPPORTED'
   | 'LIVE_STREAM'
   | 'TRANSCRIBE_FAILED'
+  | 'DECODE_TIMEOUT'
   | 'CANCELLED';
 
 export interface VodHlsManifestMeta {
@@ -148,6 +149,7 @@ export type VodSourceDescriptor =
       readonly initBase64: string;
       readonly segmentBase64: string;
       readonly sliceOffsetSec?: number;
+      readonly segmentKey?: string;
     };
 
 export interface VodContentWindowRequest {
@@ -160,6 +162,7 @@ export interface VodContentWindowRequest {
 
 export interface VodProcessWindowRequest extends VodContentWindowRequest {
   readonly tabId: number;
+  readonly frameId?: number;
 }
 
 export interface VodProcessWindowResponse {
@@ -171,6 +174,8 @@ export interface VodProcessWindowResponse {
   readonly nextSliceOffsetSec?: number;
   readonly errorCode?: VodDecodeErrorCode;
   readonly error?: string;
+  readonly retryAfterMs?: number;
+  readonly httpStatus?: number;
 }
 
 export interface HudSubtitlePayload {
@@ -346,6 +351,7 @@ export interface TranslateBatchResponse {
   readonly translations?: readonly string[];
   readonly error?: string;
   readonly retryAfterMs?: number;
+  readonly httpStatus?: number;
 }
 
 export interface TabStatusResponse {

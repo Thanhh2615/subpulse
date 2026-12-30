@@ -1,4 +1,5 @@
 import type { VadSegment } from '../core/micro-vad';
+import { getLruEntry, setLruEntry } from '../core/lru-cache';
 import {
   buildWhisperHintPrompt,
   pushBilingualContext,
@@ -239,12 +240,7 @@ export function createWhisperVadAdapter(
     if (!key) {
       return undefined;
     }
-    const hit = translationCache.get(key);
-    if (hit !== undefined) {
-      translationCache.delete(key);
-      translationCache.set(key, hit);
-    }
-    return hit;
+    return getLruEntry(translationCache, key);
   }
 
   function cachePut(source: string, translated: string): void {
@@ -253,15 +249,7 @@ export function createWhisperVadAdapter(
     if (!key || !value) {
       return;
     }
-    if (translationCache.has(key)) {
-      translationCache.delete(key);
-    } else if (translationCache.size >= MAX_SESSION_TRANSLATION_CACHE) {
-      const oldest = translationCache.keys().next().value;
-      if (oldest !== undefined) {
-        translationCache.delete(oldest);
-      }
-    }
-    translationCache.set(key, value);
+    setLruEntry(translationCache, key, value, MAX_SESSION_TRANSLATION_CACHE);
   }
 
   function abortAllActive(): void {

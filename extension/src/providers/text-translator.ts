@@ -1,3 +1,4 @@
+import { getLruEntry, setLruEntry } from '../core/lru-cache';
 import {
   buildLiveTextTranslationPrompt,
   buildTextTranslationPrompt,
@@ -9,6 +10,7 @@ import type {
   SubPulseSettings,
   TranslationContextConfig,
 } from '../shared/types';
+import { fetchGeminiWithThinkingFallback } from './gemini-thinking';
 import { rankOpenAiCompatibleIds } from './model-fetcher';
 import {
   buildMissingIndices,
@@ -47,8 +49,8 @@ const resolvedCompatModels = new Map<string, string>();
 const MAX_COMPAT_CACHE = 16;
 const noThinkingCompatCache = new Map<string, true>();
 const MAX_THINKING_COMPAT_CACHE = 32;
-const GEMINI_THINKING_MODEL_RE = /gemini-(?:2\.5|3)/i;
 const OPENAI_REASONING_MODEL_RE = /deepseek|qwen|o[134]|gpt-5|reasoning|r1/i;
+const GEMINI_TEXT_REQUEST_TIMEOUT_MS = 20_000;
 
 export class TranslatorHttpError extends Error {
   readonly status: number;
@@ -97,23 +99,6 @@ function getRetryAfterOn429(res: Response): number | undefined {
   return parseRetryAfterMs(rawHeader);
 }
 
-function setLruEntry<V>(
-  cache: Map<string, V>,
-  key: string,
-  value: V,
-  maxSize: number,
-): void {
-  if (cache.has(key)) {
-    cache.delete(key);
-  } else if (cache.size >= maxSize) {
-    const oldestKey = cache.keys().next().value;
-    if (oldestKey !== undefined) {
-      cache.delete(oldestKey);
-    }
-  }
-  cache.set(key, value);
-}
-
 export function clearResolvedCompatModelCache(): void {
   resolvedCompatModels.clear();
 }
@@ -123,12 +108,7 @@ export function clearThinkingCompatCache(): void {
 }
 
 function isNoThinkingCached(cacheKey: string): boolean {
-  if (!noThinkingCompatCache.has(cacheKey)) {
-    return false;
-  }
-  noThinkingCompatCache.delete(cacheKey);
-  noThinkingCompatCache.set(cacheKey, true);
-  return true;
+  return getLruEntry(noThinkingCompatCache, cacheKey) === true;
 }
 
 function cacheResolvedCompatModel(cacheKey: string, modelId: string): void {
@@ -581,11 +561,14 @@ export function createGeminiFlashTranslator(config: {
           useIndexedBatch: true,
         });
 
-        const res = await fetchFn(url, {
-          method: 'POST',
+        const res = await fetchGeminiWithThinkingFallback({
+          fetchImpl: fetchFn,
+          url,
+          model: rawModel,
           headers: { 'Content-Type': 'application/json' },
           signal: subOptions.signal,
-          body: JSON.stringify({
+          requestTimeoutMs: GEMINI_TEXT_REQUEST_TIMEOUT_MS,
+          buildBody: (thinkingConfig) => ({
             systemInstruction: {
               parts: [{ text: built.systemPrompt }],
             },
@@ -593,9 +576,7 @@ export function createGeminiFlashTranslator(config: {
             generationConfig: {
               temperature: 0.2,
               responseMimeType: 'application/json',
-              ...(GEMINI_THINKING_MODEL_RE.test(rawModel)
-                ? { thinkingConfig: { thinkingBudget: 0 } }
-                : {}),
+              ...(thinkingConfig ? { thinkingConfig } : {}),
             },
           }),
         });
@@ -650,11 +631,14 @@ export function createGeminiFlashTranslator(config: {
         translationContext: options.translationContext ?? config.translationContext,
       });
 
-      const res = await fetchFn(streamUrl, {
-        method: 'POST',
+      const res = await fetchGeminiWithThinkingFallback({
+        fetchImpl: fetchFn,
+        url: streamUrl,
+        model: rawModel,
         headers: { 'Content-Type': 'application/json' },
         signal: options.signal,
-        body: JSON.stringify({
+        requestTimeoutMs: GEMINI_TEXT_REQUEST_TIMEOUT_MS,
+        buildBody: (thinkingConfig) => ({
           systemInstruction: {
             parts: [{ text: built.systemPrompt }],
           },
@@ -662,9 +646,7 @@ export function createGeminiFlashTranslator(config: {
           generationConfig: {
             temperature: 0.1,
             maxOutputTokens: 256,
-            ...(GEMINI_THINKING_MODEL_RE.test(rawModel)
-              ? { thinkingConfig: { thinkingBudget: 0 } }
-              : {}),
+            ...(thinkingConfig ? { thinkingConfig } : {}),
           },
         }),
       });
@@ -795,7 +777,7 @@ export function createOpenAICompatibleTranslator(config: {
           return firstRes;
         };
 
-        const activeModel = resolvedCompatModels.get(cacheKey) ?? configuredModel;
+        const activeModel = getLruEntry(resolvedCompatModels, cacheKey) ?? configuredModel;
 
         let res = await sendCompletion(activeModel);
         if (res.status === 404 || res.status === 429) {
@@ -921,7 +903,7 @@ export function createOpenAICompatibleTranslator(config: {
         return firstRes;
       };
 
-      const activeModel = resolvedCompatModels.get(cacheKey) ?? configuredModel;
+      const activeModel = getLruEntry(resolvedCompatModels, cacheKey) ?? configuredModel;
       let res = await sendStreamCompletion(activeModel);
       if (res.status === 404 || res.status === 429) {
         resolvedCompatModels.delete(cacheKey);

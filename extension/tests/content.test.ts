@@ -135,6 +135,369 @@ describe('content script Stage 2B integration', () => {
     };
   }
 
+  type PendingTranslate = {
+    readonly items: readonly string[];
+    readonly resolve: (res: { ok: boolean; translations: string[] }) => void;
+  };
+
+  function buildSequentialVtt(count: number): string {
+    const lines = ['WEBVTT', ''];
+    for (let i = 0; i < count; i += 1) {
+      const start = `00:${String(i).padStart(2, '0')}.000`;
+      const end = `00:${String(i + 1).padStart(2, '0')}.000`;
+      lines.push(`${start} --> ${end}`, `Live cue ${i}`, '');
+    }
+    return lines.join('\n');
+  }
+
+  async function setupTwoPendingVodBatches(): Promise<{
+    readonly video: HTMLVideoElement;
+    readonly translateCalls: string[][];
+    readonly pendingTranslations: PendingTranslate[];
+    readonly sentMessages: RuntimeMessage[];
+    readonly vodCalls: () => number;
+  }> {
+    const sentMessages: RuntimeMessage[] = [];
+    const translateCalls: string[][] = [];
+    const pendingTranslations: PendingTranslate[] = [];
+    let vodCalls = 0;
+
+    sendMessageHandler = async (msg: unknown) => {
+      if (!isRecord(msg) || typeof msg.type !== 'string') {
+        return null;
+      }
+      sentMessages.push(msg as RuntimeMessage);
+      if (msg.type === 'GET_SETTINGS_SNAPSHOT') {
+        return {
+          settings: createPublicSettings({
+            enabled: true,
+            mode: 'auto',
+            experimentalVodLookahead: true,
+            lookaheadSeconds: 20,
+            contextWindowSize: 4,
+          }),
+          configuredAudioKey: true,
+          vodTranscribeReady: true,
+        };
+      }
+      if (msg.type === 'VOD_PROCESS_WINDOW') {
+        vodCalls += 1;
+        const req = msg.request as { windowStartSec: number; windowEndSec: number };
+        const cues =
+          vodCalls === 1
+            ? [{ startSec: 0.5, endSec: 5, text: 'VOD one' }]
+            : vodCalls === 2
+              ? [{ startSec: 5.5, endSec: 9, text: 'VOD two' }]
+              : [];
+        return {
+          ok: true,
+          provider: 'deepgram',
+          effectiveStartSec: req.windowStartSec,
+          effectiveEndSec: req.windowEndSec,
+          cues,
+        };
+      }
+      if (msg.type === 'TRANSLATE_BATCH') {
+        const items = Array.isArray(msg.items)
+          ? msg.items.filter((item): item is string => typeof item === 'string')
+          : [];
+        translateCalls.push(items);
+        return new Promise<{ ok: boolean; translations: string[] }>((resolve) => {
+          pendingTranslations.push({
+            items,
+            resolve: (res) => resolve(res),
+          });
+        });
+      }
+      return null;
+    };
+
+    const video = document.createElement('video');
+    Object.defineProperty(video, 'currentSrc', {
+      value: 'https://cdn.example/demo.mp4',
+      configurable: true,
+    });
+    Object.defineProperty(video, 'duration', { value: 30, configurable: true });
+    Object.defineProperty(video, 'currentTime', {
+      value: 1,
+      writable: true,
+      configurable: true,
+    });
+    Object.defineProperty(video, 'paused', { value: false, configurable: true });
+    Object.defineProperty(video, 'mediaKeys', { value: null, configurable: true });
+    document.body.appendChild(video);
+
+    await installContentScript();
+    sendRuntimeMessageToContent({ type: 'HUD_SET_ACTIVE', active: true });
+
+    await vi.waitFor(() => {
+      expect(vodCalls).toBeGreaterThanOrEqual(2);
+      expect(translateCalls).toHaveLength(2);
+    });
+
+    return {
+      video,
+      translateCalls,
+      pendingTranslations,
+      sentMessages,
+      vodCalls: () => vodCalls,
+    };
+  }
+
+  async function postTenLiveCuesAndVerifySingleConcurrency(
+    translateCalls: string[][],
+    pendingTranslations: PendingTranslate[],
+    expectedCallCountAfter: number,
+    urlSuffix: string,
+  ): Promise<void> {
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: {
+          source: 'subpulse-page-hook',
+          type: 'SUBTITLE_PAYLOAD',
+          url: `https://cdn.example/subs/${urlSuffix}.vtt`,
+          contentType: 'text/vtt',
+          body: buildSequentialVtt(10),
+        },
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(translateCalls).toHaveLength(expectedCallCountAfter);
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(translateCalls).toHaveLength(expectedCallCountAfter);
+    expect(translateCalls[expectedCallCountAfter - 1]).toEqual(
+      Array.from({ length: 8 }, (_, idx) => `Live cue ${idx}`),
+    );
+
+    const remaining = pendingTranslations.splice(0);
+    for (const entry of remaining) {
+      entry.resolve({ ok: true, translations: entry.items.map((s) => `VI:${s}`) });
+    }
+  }
+
+  it('restores single-batch live subtitle concurrency when VOD cues clear via VOD_LOOKAHEAD_BLOCKED', async () => {
+    const harness = await setupTwoPendingVodBatches();
+    expect(getHudElements().stableSpan?.textContent).toBe('VOD one');
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: { source: 'subpulse-page-hook', type: 'VOD_LOOKAHEAD_BLOCKED' },
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(harness.sentMessages.some((m) => m.type === 'VOD_CANCEL_TAB')).toBe(true);
+      expect(getHudElements().stableSpan?.textContent).toBe('');
+    });
+
+    await postTenLiveCuesAndVerifySingleConcurrency(
+      harness.translateCalls,
+      harness.pendingTranslations,
+      3,
+      'after-empty-vod-cues',
+    );
+  });
+
+  it('restores single-batch live subtitle concurrency when VOD lookahead is disabled', async () => {
+    const harness = await setupTwoPendingVodBatches();
+
+    sendRuntimeMessageToContent({
+      type: 'HUD_SETTINGS_UPDATE',
+      snapshot: {
+        settings: createPublicSettings({
+          enabled: true,
+          mode: 'auto',
+          experimentalVodLookahead: false,
+          lookaheadSeconds: 20,
+          contextWindowSize: 4,
+        }),
+        configuredAudioKey: true,
+        vodTranscribeReady: true,
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(harness.sentMessages.some((m) => m.type === 'VOD_CANCEL_TAB')).toBe(true);
+      expect(getHudElements().stableSpan?.textContent).toBe('');
+    });
+
+    await postTenLiveCuesAndVerifySingleConcurrency(
+      harness.translateCalls,
+      harness.pendingTranslations,
+      3,
+      'after-vod-disabled',
+    );
+  });
+
+  it('restores single-batch live subtitle concurrency after VIDEO_NAVIGATION reset', async () => {
+    const harness = await setupTwoPendingVodBatches();
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: {
+          source: 'subpulse-page-hook',
+          type: 'VIDEO_NAVIGATION',
+          url: 'https://cdn.example/next-episode',
+        },
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(harness.sentMessages.some((m) => m.type === 'VOD_CANCEL_TAB')).toBe(true);
+      expect(getHudElements().stableSpan?.textContent).toBe('');
+    });
+
+    await postTenLiveCuesAndVerifySingleConcurrency(
+      harness.translateCalls,
+      harness.pendingTranslations,
+      3,
+      'after-navigation-reset',
+    );
+  });
+
+  it('restores single-batch live subtitle concurrency on soft-subtitle onStateChange', async () => {
+    const harness = await setupTwoPendingVodBatches();
+
+    const container = document.createElement('div');
+    container.className = 'ytp-caption-window-container';
+    const segment = document.createElement('span');
+    segment.className = 'ytp-caption-segment';
+    segment.textContent = 'DOM soft caption';
+    container.appendChild(segment);
+    document.body.appendChild(container);
+
+    await vi.waitFor(() => {
+      expect(harness.translateCalls).toHaveLength(3);
+      expect(harness.translateCalls[2]).toEqual(['DOM soft caption']);
+      expect(harness.sentMessages.some((m) => m.type === 'VOD_CANCEL_TAB')).toBe(true);
+    });
+    expect(
+      harness.sentMessages.some(
+        (m) => m.type === 'FRAME_REPORT' && m.report.hasSubtitles === true,
+      ),
+    ).toBe(true);
+
+    const domCaptionCalls = harness.pendingTranslations.splice(2, 1);
+    domCaptionCalls[0]?.resolve({ ok: true, translations: ['VI:DOM soft caption'] });
+    await vi.waitFor(() => {
+      expect(getHudElements().stableSpan?.textContent).toBe('VI:DOM soft caption');
+    });
+
+    await postTenLiveCuesAndVerifySingleConcurrency(
+      harness.translateCalls,
+      harness.pendingTranslations,
+      4,
+      'after-soft-subtitles',
+    );
+  });
+
+  it('ignores stale VOD batches and renders seeked cues after seeking while two batches are in flight', async () => {
+    const pendingOld: PendingTranslate[] = [];
+    const translateCalls: string[][] = [];
+    const sentMessages: RuntimeMessage[] = [];
+    let vodCalls = 0;
+    sendMessageHandler = async (msg: unknown) => {
+      if (!isRecord(msg) || typeof msg.type !== 'string') {
+        return null;
+      }
+      sentMessages.push(msg as RuntimeMessage);
+      if (msg.type === 'GET_SETTINGS_SNAPSHOT') {
+        return {
+          settings: createPublicSettings({
+            enabled: true,
+            mode: 'auto',
+            experimentalVodLookahead: true,
+            lookaheadSeconds: 20,
+            contextWindowSize: 4,
+          }),
+          configuredAudioKey: true,
+          vodTranscribeReady: true,
+        };
+      }
+      if (msg.type === 'VOD_PROCESS_WINDOW') {
+        vodCalls += 1;
+        const req = msg.request as { windowStartSec: number; windowEndSec: number };
+        const cues =
+          vodCalls === 1
+            ? [{ startSec: 0.5, endSec: 5, text: 'Old one' }]
+            : vodCalls === 2
+              ? [{ startSec: 5.5, endSec: 9, text: 'Old two' }]
+              : [];
+        return {
+          ok: true,
+          provider: 'deepgram',
+          effectiveStartSec: req.windowStartSec,
+          effectiveEndSec: req.windowEndSec,
+          cues,
+        };
+      }
+      if (msg.type === 'TRANSLATE_BATCH') {
+        const items = Array.isArray(msg.items)
+          ? msg.items.filter((item): item is string => typeof item === 'string')
+          : [];
+        translateCalls.push(items);
+        if (translateCalls.length <= 2) {
+          return new Promise<{ ok: boolean; translations: string[] }>((resolve) => {
+            pendingOld.push({
+              items,
+              resolve: (res) => resolve(res),
+            });
+          });
+        }
+        return { ok: true, translations: items.map((s) => `VI:${s}`) };
+      }
+      return null;
+    };
+
+    const video = document.createElement('video');
+    Object.defineProperty(video, 'currentSrc', {
+      value: 'https://cdn.example/demo.mp4',
+      configurable: true,
+    });
+    Object.defineProperty(video, 'duration', { value: 30, configurable: true });
+    Object.defineProperty(video, 'currentTime', {
+      value: 1,
+      writable: true,
+      configurable: true,
+    });
+    Object.defineProperty(video, 'paused', { value: false, configurable: true });
+    Object.defineProperty(video, 'mediaKeys', { value: null, configurable: true });
+    document.body.appendChild(video);
+
+    await installContentScript();
+    sendRuntimeMessageToContent({ type: 'HUD_SET_ACTIVE', active: true });
+
+    await vi.waitFor(() => {
+      expect(translateCalls).toHaveLength(2);
+      expect(pendingOld).toHaveLength(2);
+    });
+    expect(translateCalls.map((items) => items.join(','))).toEqual(['Old one', 'Old two']);
+
+    video.currentTime = 6;
+    video.dispatchEvent(new Event('seeked'));
+
+    await vi.waitFor(() => {
+      expect(translateCalls).toHaveLength(3);
+      expect(getHudElements().stableSpan?.textContent).toBe('VI:Old two');
+    });
+    expect(translateCalls[2]).toEqual(['Old two']);
+
+    pendingOld[0]?.resolve({ ok: true, translations: ['STALE_ONE'] });
+    pendingOld[1]?.resolve({ ok: true, translations: ['STALE_TWO'] });
+    await Promise.resolve();
+    await Promise.resolve();
+    video.dispatchEvent(new Event('timeupdate'));
+
+    expect(getHudElements().stableSpan?.textContent).toBe('VI:Old two');
+    expect(sentMessages.some((m) => m.type === 'VOD_CANCEL_TAB')).toBe(true);
+  });
+
   it('propagates retryAfterMs from TRANSLATE_BATCH error responses into scheduler backoff', async () => {
     vi.useFakeTimers();
 
@@ -732,7 +1095,7 @@ describe('content script Stage 2B integration', () => {
     document.body.appendChild(video);
 
     await installContentScript();
-    // Activate frame -> triggers VOD_PROCESS_WINDOW for [0..8] and [8..23]
+    // Activate frame -> triggers VOD_PROCESS_WINDOW for [0..5] and [5..20] in parallel
     sendRuntimeMessageToContent({ type: 'HUD_SET_ACTIVE', active: true });
 
     await vi.waitFor(() => {
@@ -758,6 +1121,131 @@ describe('content script Stage 2B integration', () => {
     Object.defineProperty(document, 'visibilityState', {
       value: 'visible',
       configurable: true,
+    });
+  });
+
+  it('uses VOD-scoped concurrency 2 for lookahead cues and restores single-batch live subtitle concurrency on timedtext switch', async () => {
+    const multiCueVtt = buildSequentialVtt(10);
+    const translateCalls: string[][] = [];
+    const pendingTranslations: Array<{
+      readonly items: readonly string[];
+      readonly resolve: (res: { ok: boolean; translations: string[] }) => void;
+    }> = [];
+    let vodCalls = 0;
+
+    sendMessageHandler = async (msg: unknown) => {
+      if (!isRecord(msg) || typeof msg.type !== 'string') {
+        return null;
+      }
+      if (msg.type === 'GET_SETTINGS_SNAPSHOT') {
+        return {
+          settings: createPublicSettings({
+            enabled: true,
+            mode: 'auto',
+            experimentalVodLookahead: true,
+            lookaheadSeconds: 20,
+            contextWindowSize: 4,
+          }),
+          configuredAudioKey: true,
+          vodTranscribeReady: true,
+        };
+      }
+      if (msg.type === 'VOD_PROCESS_WINDOW') {
+        vodCalls += 1;
+        const req = msg.request as { windowStartSec: number; windowEndSec: number };
+        if (vodCalls === 1) {
+          return {
+            ok: true,
+            provider: 'deepgram',
+            effectiveStartSec: req.windowStartSec,
+            effectiveEndSec: req.windowEndSec,
+            cues: [{ startSec: 0.5, endSec: 5, text: 'VOD one' }],
+          };
+        }
+        return {
+          ok: true,
+          provider: 'deepgram',
+          effectiveStartSec: req.windowStartSec,
+          effectiveEndSec: req.windowEndSec,
+          cues: [{ startSec: 5.5, endSec: 9, text: 'VOD two' }],
+        };
+      }
+      if (msg.type === 'TRANSLATE_BATCH') {
+        const items = Array.isArray(msg.items)
+          ? msg.items.filter((item): item is string => typeof item === 'string')
+          : [];
+        translateCalls.push(items);
+        return new Promise((resolve) => {
+          pendingTranslations.push({ items, resolve });
+        });
+      }
+      return null;
+    };
+
+    const video = document.createElement('video');
+    Object.defineProperty(video, 'currentSrc', {
+      value: 'https://cdn.example/demo.mp4',
+      configurable: true,
+    });
+    Object.defineProperty(video, 'duration', { value: 30, configurable: true });
+    Object.defineProperty(video, 'currentTime', { value: 1, writable: true, configurable: true });
+    Object.defineProperty(video, 'paused', { value: false, configurable: true });
+    Object.defineProperty(video, 'mediaKeys', { value: null, configurable: true });
+    document.body.appendChild(video);
+
+    await installContentScript();
+    sendRuntimeMessageToContent({ type: 'HUD_SET_ACTIVE', active: true });
+
+    await vi.waitFor(() => {
+      expect(vodCalls).toBeGreaterThanOrEqual(2);
+      expect(translateCalls).toHaveLength(2);
+    });
+    expect(translateCalls.map((items) => items.join(','))).toEqual(['VOD one', 'VOD two']);
+
+    const vodTranslations = pendingTranslations.splice(0, 2);
+    for (const entry of vodTranslations) {
+      entry.resolve({ ok: true, translations: entry.items.map((s) => `VI:${s}`) });
+    }
+    await vi.waitFor(() => {
+      expect(getHudElements().stableSpan?.textContent).toBe('VI:VOD one');
+    });
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: window,
+        data: {
+          source: 'subpulse-page-hook',
+          type: 'SUBTITLE_PAYLOAD',
+          url: 'https://cdn.example/subs/live.vtt',
+          contentType: 'text/vtt',
+          body: multiCueVtt,
+        },
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(translateCalls).toHaveLength(3);
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(translateCalls).toHaveLength(3);
+    expect(translateCalls[2]).toEqual([
+      'Live cue 0',
+      'Live cue 1',
+      'Live cue 2',
+      'Live cue 3',
+      'Live cue 4',
+      'Live cue 5',
+      'Live cue 6',
+      'Live cue 7',
+    ]);
+
+    const liveTranslations = pendingTranslations.splice(0);
+    for (const entry of liveTranslations) {
+      entry.resolve({ ok: true, translations: entry.items.map((s) => `VI:${s}`) });
+    }
+    await vi.waitFor(() => {
+      expect(getHudElements().toastEl?.textContent ?? '').not.toContain('Lỗi');
     });
   });
 });

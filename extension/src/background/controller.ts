@@ -3,6 +3,7 @@ import { sanitizePageContext } from '../core/prompt-builder';
 import { TranslatorHttpError } from '../providers/text-translator';
 import type { ShortcutCommandName } from '../shared/shortcuts';
 import {
+  DEFAULT_SETTINGS,
   hasConfiguredAudioKey,
   sanitizeSettings,
   toContentSettingsSnapshot,
@@ -241,7 +242,7 @@ function resolveTranslatorMeta(settings: SubPulseSettings): {
     case 'gemini-flash':
       return {
         provider: 'gemini-flash',
-        model: settings.geminiFlashModel || 'gemini-2.5-flash',
+        model: settings.geminiFlashModel || DEFAULT_SETTINGS.geminiFlashModel,
       };
     case 'openai-compatible':
       return {
@@ -271,48 +272,103 @@ export function createBackgroundController(
 
   interface VodTabJobState {
     generation: number;
-    frameId: number;
-    inFlight: boolean;
+    lastFrameId: number;
+    inFlightJobs: Map<string, number>;
     lastNavKey: string;
   }
   const vodTabJobs = new Map<number, VodTabJobState>();
+  const vodCancelChains = new Map<number, Promise<void>>();
+  let globalVodCancelBarrier: Promise<void> | null = null;
   let lastVodSourceLang: string | null = null;
 
   function ensureVodTabJob(tabId: number): VodTabJobState {
     let entry = vodTabJobs.get(tabId);
     if (!entry) {
-      entry = { generation: 0, frameId: 0, inFlight: false, lastNavKey: '' };
+      entry = { generation: 0, lastFrameId: 0, inFlightJobs: new Map<string, number>(), lastNavKey: '' };
       vodTabJobs.set(tabId, entry);
     }
     return entry;
   }
 
+  function enqueueVodCancelChain(tabId: number, fn: () => Promise<void>): Promise<void> {
+    const previous = vodCancelChains.get(tabId) ?? Promise.resolve();
+    const next = previous.catch(() => {}).then(fn);
+    vodCancelChains.set(tabId, next);
+    void next.then(
+      () => {
+        if (vodCancelChains.get(tabId) === next) {
+          vodCancelChains.delete(tabId);
+        }
+      },
+      () => {
+        if (vodCancelChains.get(tabId) === next) {
+          vodCancelChains.delete(tabId);
+        }
+      },
+    );
+    return next;
+  }
+
   async function cancelVodForTab(tabId: number, expectedFrameId?: number): Promise<void> {
     const entry = vodTabJobs.get(tabId);
     if (expectedFrameId !== undefined) {
-      if (!entry || entry.frameId !== expectedFrameId) {
+      if (!entry) {
+        return;
+      }
+      const hasFrameInFlight = Array.from(entry.inFlightJobs.values()).includes(expectedFrameId);
+      if (!hasFrameInFlight && (entry.inFlightJobs.size > 0 || entry.lastFrameId !== expectedFrameId)) {
         return;
       }
     }
     if (entry) {
       entry.generation += 1;
-      entry.inFlight = false;
+      entry.inFlightJobs.clear();
     }
-    await deps.cancelOffscreenVodTab?.(tabId).catch(() => {});
-    await deps.vodHeaderRules?.clearRuleForTab(tabId).catch(() => {});
+    await enqueueVodCancelChain(tabId, async () => {
+      await deps.cancelOffscreenVodTab?.(tabId).catch(() => {});
+      await deps.vodHeaderRules?.clearRuleForTab(tabId).catch(() => {});
+    });
   }
 
   async function cancelAllVodJobs(): Promise<void> {
-    const tabIds = Array.from(vodTabJobs.keys());
+    const tabIds = Array.from(
+      new Set<number>([...vodTabJobs.keys(), ...vodCancelChains.keys()]),
+    );
     for (const tabId of tabIds) {
       const entry = vodTabJobs.get(tabId);
       if (entry) {
         entry.generation += 1;
-        entry.inFlight = false;
+        entry.inFlightJobs.clear();
       }
-      await deps.cancelOffscreenVodTab?.(tabId).catch(() => {});
     }
-    await deps.vodHeaderRules?.clearAllRules().catch(() => {});
+    const previousBarrier = globalVodCancelBarrier;
+    const barrier = (async () => {
+      if (previousBarrier) {
+        await previousBarrier.catch(() => {});
+      }
+      await Promise.all(
+        tabIds.map((tabId) =>
+          enqueueVodCancelChain(tabId, async () => {
+            await deps.cancelOffscreenVodTab?.(tabId).catch(() => {});
+          }),
+        ),
+      );
+      await deps.vodHeaderRules?.clearAllRules().catch(() => {});
+    })();
+    globalVodCancelBarrier = barrier;
+    void barrier.then(
+      () => {
+        if (globalVodCancelBarrier === barrier) {
+          globalVodCancelBarrier = null;
+        }
+      },
+      () => {
+        if (globalVodCancelBarrier === barrier) {
+          globalVodCancelBarrier = null;
+        }
+      },
+    );
+    return barrier;
   }
 
   function runSerializedCapture<T>(fn: () => Promise<T>): Promise<T> {
@@ -1080,7 +1136,7 @@ export function createBackgroundController(
         }
 
         if (toStore.length > 0) {
-          await cache.setMany(toStore).catch((cacheErr: unknown) => {
+          void cache.setMany(toStore).catch((cacheErr: unknown) => {
             console.warn('[SubPulse:Background] Translation cache write failed', cacheErr);
           });
         }
@@ -1119,6 +1175,20 @@ export function createBackgroundController(
           error: '[SubPulse:Background] VOD job skipped for inactive or invalid tab',
         };
       }
+      if (
+        typeof request.jobId !== 'string' ||
+        request.jobId.trim().length === 0 ||
+        request.jobId.length > 128 ||
+        !Number.isFinite(request.windowStartSec) ||
+        !Number.isFinite(request.windowEndSec) ||
+        request.windowEndSec <= request.windowStartSec
+      ) {
+        return {
+          ok: false,
+          errorCode: 'TRANSCRIBE_FAILED',
+          error: '[SubPulse:Background] Invalid VOD window request',
+        };
+      }
       if (!deps.processOffscreenVodWindow) {
         return {
           ok: false,
@@ -1143,11 +1213,46 @@ export function createBackgroundController(
         }
       }
 
+      for (let cancelWaitAttempt = 0; cancelWaitAttempt < 16; cancelWaitAttempt += 1) {
+        const pendingGlobal = globalVodCancelBarrier;
+        const pendingCancel = vodCancelChains.get(tabId);
+        if (!pendingGlobal && !pendingCancel) {
+          break;
+        }
+        if (pendingGlobal) {
+          await pendingGlobal.catch(() => {});
+        }
+        if (pendingCancel) {
+          await pendingCancel.catch(() => {});
+        }
+        if (tabId <= 0 || removedTabIds.has(tabId)) {
+          return {
+            ok: false,
+            errorCode: 'CANCELLED',
+            error: '[SubPulse:Background] VOD job skipped for inactive or invalid tab',
+          };
+        }
+      }
+      if (globalVodCancelBarrier || vodCancelChains.has(tabId)) {
+        return {
+          ok: false,
+          errorCode: 'CANCELLED',
+          error: '[SubPulse:Background] VOD cancel chain still draining',
+        };
+      }
+
       const vodJob = ensureVodTabJob(tabId);
-      const prevInFlight = vodJob.inFlight;
-      const myGen = ++vodJob.generation;
-      vodJob.frameId = frameId;
-      vodJob.inFlight = true;
+      const jobKey = `${frameId}:${request.jobId}`;
+      if (vodJob.inFlightJobs.has(jobKey)) {
+        return {
+          ok: false,
+          errorCode: 'CANCELLED',
+          error: '[SubPulse:Background] Duplicate in-flight VOD job',
+        };
+      }
+      const myGen = vodJob.generation;
+      vodJob.lastFrameId = frameId;
+      vodJob.inFlightJobs.set(jobKey, frameId);
       const navUrl =
         request.source.kind !== 'mse-segment' && request.source.pageUrl
           ? request.source.pageUrl
@@ -1160,13 +1265,6 @@ export function createBackgroundController(
         removedTabIds.has(tabId) || vodTabJobs.get(tabId)?.generation !== myGen;
 
       try {
-        if (prevInFlight) {
-          await deps.cancelOffscreenVodTab?.(tabId).catch(() => {});
-          if (isStale()) {
-            return { ok: false, errorCode: 'CANCELLED', error: 'VOD job superseded' };
-          }
-        }
-
         if (deps.isTabActive) {
           const active = await deps.isTabActive(tabId).catch(() => false);
           if (!active || isStale()) {
@@ -1202,8 +1300,14 @@ export function createBackgroundController(
           );
           if (isStale()) {
             const latestJob = vodTabJobs.get(tabId);
-            if (!latestJob || !latestJob.inFlight) {
-              await deps.vodHeaderRules.clearRuleForTab(tabId).catch(() => {});
+            if (!latestJob || latestJob.inFlightJobs.size === 0) {
+              await enqueueVodCancelChain(tabId, async () => {
+                const currentJob = vodTabJobs.get(tabId);
+                if (currentJob && currentJob.inFlightJobs.size > 0) {
+                  return;
+                }
+                await deps.vodHeaderRules?.clearRuleForTab(tabId).catch(() => {});
+              }).catch(() => {});
             }
             return { ok: false, errorCode: 'CANCELLED', error: 'VOD job cancelled' };
           }
@@ -1218,6 +1322,7 @@ export function createBackgroundController(
           {
             ...request,
             tabId,
+            frameId,
           },
           settings,
         );
@@ -1240,7 +1345,7 @@ export function createBackgroundController(
       } finally {
         const latest = vodTabJobs.get(tabId);
         if (latest && latest.generation === myGen) {
-          latest.inFlight = false;
+          latest.inFlightJobs.delete(jobKey);
         }
       }
     },

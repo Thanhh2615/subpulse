@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { clearGeminiThinkingCache } from '../src/providers/gemini-thinking';
 import {
   type PartialParseResult,
   TranslatorHttpError,
@@ -18,6 +19,7 @@ describe('TextTranslator adapters', () => {
   beforeEach(() => {
     clearResolvedCompatModelCache();
     clearThinkingCompatCache();
+    clearGeminiThinkingCache();
   });
   it('translates batches via google-free and aligns array output cleanly', async () => {
     const fetchMock = vi.fn(async () =>
@@ -77,6 +79,162 @@ describe('TextTranslator adapters', () => {
 
     expect(out).toEqual(['Chào thám tử', 'Đi thôi']);
     expect(capturedBody).toContain('Previously on the rooftop');
+  });
+
+  it('sends seeded thinkingBudget 1 for gemini-3.5-flash-lite batch translation without HTTP 400 probe', async () => {
+    const budgets: Array<number | undefined> = [];
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        generationConfig?: { thinkingConfig?: { thinkingBudget?: number } };
+      };
+      budgets.push(body.generationConfig?.thinkingConfig?.thinkingBudget);
+      if (body.generationConfig?.thinkingConfig?.thinkingBudget !== 1) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 400,
+              message: 'Request contains an invalid argument.',
+              status: 'INVALID_ARGUMENT',
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: JSON.stringify({ translations: ['Xin chào'] }) }],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+
+    const translator = createGeminiFlashTranslator({
+      apiKey: 'gm-key',
+      model: 'gemini-3.5-flash-lite',
+      fetchImpl: fetchMock,
+    });
+
+    const out = await translator.translateBatch(['Hello'], {
+      sourceLang: 'en',
+      targetLang: 'vi',
+      contextLines: [],
+    });
+    expect(out).toEqual(['Xin chào']);
+    expect(budgets).toEqual([1]);
+
+    const cached = await translator.translateBatch(['Bye'], {
+      sourceLang: 'en',
+      targetLang: 'vi',
+      contextLines: [],
+    });
+    expect(cached).toEqual(['Xin chào']);
+    expect(budgets).toEqual([1, 1]);
+  });
+
+  it('sends seeded thinkingBudget 1 for gemini-3.5-flash-lite streaming translation without HTTP 400 probe', async () => {
+    const encoder = new TextEncoder();
+    const budgets: Array<number | undefined> = [];
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        generationConfig?: { thinkingConfig?: { thinkingBudget?: number } };
+      };
+      budgets.push(body.generationConfig?.thinkingConfig?.thinkingBudget);
+      if (body.generationConfig?.thinkingConfig?.thinkingBudget !== 1) {
+        return new Response(
+          JSON.stringify({
+            error: { code: 400, message: 'Request contains an invalid argument.' },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                'data: {"candidates":[{"content":{"parts":[{"text":"Xin "}]}}]}\n\n',
+              ),
+            );
+            controller.enqueue(
+              encoder.encode(
+                'data: {"candidates":[{"content":{"parts":[{"text":"chào"}]}}]}\n\n',
+              ),
+            );
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    });
+
+    const translator = createGeminiFlashTranslator({
+      apiKey: 'gm-key',
+      model: 'gemini-3.5-flash-lite',
+      fetchImpl: fetchMock,
+    });
+    const partials: string[] = [];
+    const out = await translator.translateStream?.(
+      'Hello',
+      { sourceLang: 'en', targetLang: 'vi', contextLines: [] },
+      (partial) => partials.push(partial),
+    );
+    expect(out).toBe('Xin chào');
+    expect(partials).toEqual(['Xin', 'Xin chào']);
+    expect(budgets).toEqual([1]);
+  });
+
+  it('retries gemini-3.5-flash batch translation with thinkingBudget 1 when budget 0 is rejected with HTTP 400', async () => {
+    const budgets: Array<number | undefined> = [];
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        generationConfig?: { thinkingConfig?: { thinkingBudget?: number } };
+      };
+      budgets.push(body.generationConfig?.thinkingConfig?.thinkingBudget);
+      if (body.generationConfig?.thinkingConfig?.thinkingBudget === 0) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 400,
+              message: 'Request contains an invalid argument.',
+              status: 'INVALID_ARGUMENT',
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: JSON.stringify({ translations: ['Xin chào'] }) }],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+
+    const translator = createGeminiFlashTranslator({
+      apiKey: 'gm-key',
+      model: 'gemini-3.5-flash',
+      fetchImpl: fetchMock,
+    });
+
+    const out = await translator.translateBatch(['Hello'], {
+      sourceLang: 'en',
+      targetLang: 'vi',
+      contextLines: [],
+    });
+    expect(out).toEqual(['Xin chào']);
+    expect(budgets).toEqual([0, 1]);
   });
 
   it('supports openai-compatible endpoint (Groq/OpenAI/Ollama) and rejects auth errors cleanly', async () => {

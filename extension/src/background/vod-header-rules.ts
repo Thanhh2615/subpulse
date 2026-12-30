@@ -169,6 +169,7 @@ export function createVodHeaderRuleService(
 ): VodHeaderRuleService {
   const activeRuleByTab = new Map<number, { readonly ruleId: number; readonly key: string }>();
   let reconcilePromise: Promise<void> | null = null;
+  let opTail: Promise<void> | null = null;
 
   function getApi(): DnrApiLike | null {
     if (deps.dnrApi !== undefined) {
@@ -191,6 +192,24 @@ export function createVodHeaderRuleService(
     return typeof chrome !== 'undefined' && chrome.tabs?.TAB_ID_NONE !== undefined
       ? chrome.tabs.TAB_ID_NONE
       : -1;
+  }
+
+  function trackSerialized<T>(result: Promise<T>): Promise<T> {
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    opTail = tail;
+    void tail.then(() => {
+      if (opTail === tail) {
+        opTail = null;
+      }
+    });
+    return result;
+  }
+
+  function runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    return trackSerialized(opTail === null ? fn() : opTail.then(fn));
   }
 
   function reconcileOrphanRules(api: DnrApiLike): Promise<void> {
@@ -219,11 +238,10 @@ export function createVodHeaderRuleService(
     return reconcilePromise;
   }
 
-  async function clearRuleForTab(tabId: number): Promise<void> {
+  async function clearRuleForTabNow(tabId: number, api: DnrApiLike | null): Promise<void> {
     const tracked = activeRuleByTab.get(tabId);
     const ruleId = tracked?.ruleId ?? computeRuleIdForTab(tabId);
     activeRuleByTab.delete(tabId);
-    const api = getApi();
     if (!api) {
       return;
     }
@@ -234,22 +252,90 @@ export function createVodHeaderRuleService(
     }
   }
 
-  async function clearAllRules(): Promise<void> {
-    activeRuleByTab.clear();
-    const api = getApi();
-    if (!api) {
-      return;
-    }
+  async function ensureRuleForTabImpl(
+    tabId: number,
+    mediaUrl: string,
+    pageUrl: string,
+    settings: SubPulseSettings,
+    api: DnrApiLike,
+    runtimeId: string,
+  ): Promise<boolean> {
+    await reconcileOrphanRules(api);
+
+    let parsedMedia: URL;
+    let parsedPage: URL;
     try {
-      const existing = await api.getSessionRules();
-      const vodIds = existing
-        .map((r) => r.id)
-        .filter((id) => id >= VOD_DNR_RULE_ID_MIN && id <= VOD_DNR_RULE_ID_MAX);
-      if (vodIds.length > 0) {
-        await api.updateSessionRules({ removeRuleIds: vodIds });
-      }
+      parsedMedia = new URL(mediaUrl);
+      parsedPage = new URL(pageUrl);
     } catch {
-      // Ignore cleanup errors
+      return false;
+    }
+
+    if (
+      (parsedMedia.protocol !== 'http:' && parsedMedia.protocol !== 'https:') ||
+      (parsedPage.protocol !== 'http:' && parsedPage.protocol !== 'https:')
+    ) {
+      return false;
+    }
+
+    const mediaHost = normalizeHost(parsedMedia.hostname);
+    if (!mediaHost) {
+      return false;
+    }
+
+    const excludedDomains = collectExcludedDomains(settings);
+    // Reject both when mediaHost is a subdomain of an excluded domain AND when an excluded
+    // domain is a subdomain of mediaHost (since Chrome requestDomains matches subdomains too).
+    if (
+      excludedDomains.some(
+        (domain) =>
+          matchesDomainOrSubdomain(mediaHost, domain) ||
+          matchesDomainOrSubdomain(domain, mediaHost),
+      )
+    ) {
+      await clearRuleForTabNow(tabId, api);
+      return false;
+    }
+
+    const originReferer = `${parsedPage.origin}/`;
+    const ruleId = computeRuleIdForTab(tabId);
+    const cacheKey = `${mediaHost}|${originReferer}`;
+    const existing = activeRuleByTab.get(tabId);
+    if (existing && existing.ruleId === ruleId && existing.key === cacheKey) {
+      return true;
+    }
+
+    const rule: DnrSessionRule = {
+      id: ruleId,
+      priority: 1,
+      action: {
+        type: 'modifyHeaders',
+        requestHeaders: [
+          {
+            header: 'Referer',
+            operation: 'set',
+            value: originReferer,
+          },
+        ],
+      },
+      condition: {
+        initiatorDomains: [runtimeId],
+        tabIds: [getTabIdNone()],
+        requestDomains: [mediaHost],
+        resourceTypes: ['xmlhttprequest', 'other'],
+      },
+    };
+
+    try {
+      await api.updateSessionRules({
+        removeRuleIds: [ruleId],
+        addRules: [rule],
+      });
+      activeRuleByTab.set(tabId, { ruleId, key: cacheKey });
+      return true;
+    } catch {
+      activeRuleByTab.delete(tabId);
+      return false;
     }
   }
 
@@ -265,86 +351,34 @@ export function createVodHeaderRuleService(
       if (!api || !runtimeId || tabId < 0) {
         return false;
       }
-
-      await reconcileOrphanRules(api);
-
-      let parsedMedia: URL;
-      let parsedPage: URL;
-      try {
-        parsedMedia = new URL(mediaUrl);
-        parsedPage = new URL(pageUrl);
-      } catch {
-        return false;
-      }
-
-      if (
-        (parsedMedia.protocol !== 'http:' && parsedMedia.protocol !== 'https:') ||
-        (parsedPage.protocol !== 'http:' && parsedPage.protocol !== 'https:')
-      ) {
-        return false;
-      }
-
-      const mediaHost = normalizeHost(parsedMedia.hostname);
-      if (!mediaHost) {
-        return false;
-      }
-
-      const excludedDomains = collectExcludedDomains(settings);
-      // Reject both when mediaHost is a subdomain of an excluded domain AND when an excluded
-      // domain is a subdomain of mediaHost (since Chrome requestDomains matches subdomains too).
-      if (
-        excludedDomains.some(
-          (domain) =>
-            matchesDomainOrSubdomain(mediaHost, domain) ||
-            matchesDomainOrSubdomain(domain, mediaHost),
-        )
-      ) {
-        await clearRuleForTab(tabId);
-        return false;
-      }
-
-      const originReferer = `${parsedPage.origin}/`;
-      const ruleId = computeRuleIdForTab(tabId);
-      const cacheKey = `${mediaHost}|${originReferer}`;
-      const existing = activeRuleByTab.get(tabId);
-      if (existing && existing.key === cacheKey) {
-        return true;
-      }
-
-      const rule: DnrSessionRule = {
-        id: ruleId,
-        priority: 1,
-        action: {
-          type: 'modifyHeaders',
-          requestHeaders: [
-            {
-              header: 'Referer',
-              operation: 'set',
-              value: originReferer,
-            },
-          ],
-        },
-        condition: {
-          initiatorDomains: [runtimeId],
-          tabIds: [getTabIdNone()],
-          requestDomains: [mediaHost],
-          resourceTypes: ['xmlhttprequest', 'other'],
-        },
-      };
-
-      try {
-        await api.updateSessionRules({
-          removeRuleIds: [ruleId],
-          addRules: [rule],
-        });
-        activeRuleByTab.set(tabId, { ruleId, key: cacheKey });
-        return true;
-      } catch {
-        return false;
-      }
+      return runSerialized(() =>
+        ensureRuleForTabImpl(tabId, mediaUrl, pageUrl, settings, api, runtimeId),
+      );
     },
 
-    clearRuleForTab,
-    clearAllRules,
+    async clearRuleForTab(tabId: number): Promise<void> {
+      return runSerialized(() => clearRuleForTabNow(tabId, getApi()));
+    },
+
+    async clearAllRules(): Promise<void> {
+      return runSerialized(async () => {
+        activeRuleByTab.clear();
+        const api = getApi();
+        if (!api) {
+          return;
+        }
+        try {
+          const existing = await api.getSessionRules();
+          const vodIds = existing
+            .map((r) => r.id)
+            .filter((id) => id >= VOD_DNR_RULE_ID_MIN && id <= VOD_DNR_RULE_ID_MAX);
+          if (vodIds.length > 0) {
+            await api.updateSessionRules({ removeRuleIds: vodIds });
+          }
+        } catch {
+          // Ignore cleanup errors
+        }
+      });
+    },
   };
 }

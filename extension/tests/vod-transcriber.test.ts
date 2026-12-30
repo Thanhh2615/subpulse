@@ -6,6 +6,7 @@ import {
   parseWhisperVodCues,
   resolveVodTranscriberProvider,
   transcribeVodAudioWindow,
+  VodTranscribeError,
 } from '../src/providers/vod-transcriber';
 import { sanitizeSettings } from '../src/shared/settings';
 
@@ -206,5 +207,178 @@ describe('vod-transcriber', () => {
       fetchImpl,
     });
     expect(calledModels).toEqual(['whisper-large-v3-turbo', 'whisper-1']);
+  });
+
+  it('throws VodTranscribeError with status and retryAfterMs parsed from Retry-After on HTTP 429', async () => {
+    const fetchImpl = vi.fn(async () =>
+      new Response('rate limited', {
+        status: 429,
+        headers: { 'retry-after': '7' },
+      }),
+    );
+    const settings = sanitizeSettings({
+      audioProvider: 'deepgram-live',
+      keys: { deepgramApiKey: 'dg-test' },
+    });
+
+    let caught: unknown = null;
+    try {
+      await transcribeVodAudioWindow({
+        wavBytes: new Uint8Array([1, 2, 3, 4]),
+        windowStartSec: 0,
+        sourceLang: 'auto',
+        settings,
+        fetchImpl,
+      });
+    } catch (err: unknown) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(VodTranscribeError);
+    expect(caught).toMatchObject({
+      provider: 'deepgram',
+      status: 429,
+      retryAfterMs: 7000,
+    });
+  });
+
+  it('decodes base64 boundaries and rejects blank, invalid, or oversized payloads', () => {
+    expect(decodeBase64ToUint8Array('   ')).toBeNull();
+    expect(decodeBase64ToUint8Array('%%%not-base64%%%')).toBeNull();
+    expect(
+      decodeBase64ToUint8Array(encodeUint8ArrayToBase64(new Uint8Array([1, 2, 3])), 2),
+    ).toBeNull();
+    expect(
+      decodeBase64ToUint8Array(encodeUint8ArrayToBase64(new Uint8Array([1, 2])), 2),
+    ).toEqual(new Uint8Array([1, 2]));
+  });
+
+  it('skips malformed Deepgram/Whisper entries, enforces minimum cue durations, and splits words on pauses', () => {
+    expect(parseDeepgramVodCues(null, 0)).toEqual([]);
+    expect(
+      parseDeepgramVodCues({ results: { utterances: [{ transcript: 'missing start' }] } }, 0),
+    ).toEqual([]);
+    expect(
+      parseDeepgramVodCues(
+        {
+          results: {
+            utterances: [
+              { start: 1, end: 0.5, transcript: 'Short end' },
+              { start: -1, end: 2, transcript: 'Negative start' },
+            ],
+          },
+        },
+        0,
+      ),
+    ).toEqual([{ startSec: 1, endSec: 1.25, text: 'Short end' }]);
+
+    const pauseWords = parseDeepgramVodCues(
+      {
+        results: {
+          channels: [
+            {
+              alternatives: [
+                {
+                  words: [
+                    { word: 'Hello', start: 0.1, end: 0.4 },
+                    { punctuated_word: 'world', start: 0.45, end: 0.3 },
+                    { word: 'after', start: 1.3, end: 1.5 },
+                    { word: '', start: 1.6, end: 1.7 },
+                    { word: 'bad', start: 'x', end: 1.5 },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      },
+      10,
+    );
+    expect(pauseWords).toEqual([
+      { startSec: 10.1, endSec: 10.7, text: 'Hello world' },
+      { startSec: 11.3, endSec: 11.55, text: 'after' },
+    ]);
+
+    expect(parseWhisperVodCues({ segments: 'bad' }, 0)).toEqual([]);
+    expect(
+      parseWhisperVodCues(
+        {
+          segments: [
+            'bad',
+            { start: -1, end: 1, text: 'Bad start' },
+            { start: 2, end: 1, text: 'Short whisper' },
+            { start: 3, end: 4, text: '   ' },
+          ],
+        },
+        5,
+      ),
+    ).toEqual([{ startSec: 7, endSec: 7.25, text: 'Short whisper' }]);
+  });
+
+  it('validates VOD audio buffers/window bounds and surfaces provider HTTP 503 Retry-After with explicit language', async () => {
+    const settings = sanitizeSettings({
+      audioProvider: 'deepgram-live',
+      keys: { deepgramApiKey: 'dg-test' },
+    });
+    expect(
+      resolveVodTranscriberProvider(
+        sanitizeSettings({ audioProvider: 'openai-whisper', keys: { openaiApiKey: 'sk-1' } }),
+      ),
+    ).toBe('openai');
+
+    await expect(
+      transcribeVodAudioWindow({
+        wavBytes: new Uint8Array(0),
+        windowStartSec: 0,
+        sourceLang: 'auto',
+        settings,
+      }),
+    ).rejects.toThrow('Invalid VOD audio buffer size');
+    await expect(
+      transcribeVodAudioWindow({
+        wavBytes: new Uint8Array([1, 2]),
+        windowStartSec: -1,
+        sourceLang: 'auto',
+        settings,
+      }),
+    ).rejects.toThrow('Invalid VOD windowStartSec');
+    await expect(
+      transcribeVodAudioWindow({
+        wavBytes: new Uint8Array([1, 2]),
+        windowStartSec: 0,
+        sourceLang: 'auto',
+        settings: sanitizeSettings({}),
+      }),
+    ).rejects.toThrow('No Deepgram, Groq, or OpenAI API key configured');
+
+    const capturedUrls: string[] = [];
+    const okFetch = vi.fn(async (input: string | URL | Request) => {
+      capturedUrls.push(
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+      );
+      return new Response(JSON.stringify({ results: { utterances: [] } }), { status: 200 });
+    });
+    const explicitLanguage = await transcribeVodAudioWindow({
+      wavBytes: new Uint8Array([1, 2]),
+      windowStartSec: 0,
+      sourceLang: 'en',
+      settings,
+      fetchImpl: okFetch,
+    });
+    expect(explicitLanguage.cues).toEqual([]);
+    expect(capturedUrls[0]).toContain('language=en');
+
+    const fetch503 = vi.fn(async () =>
+      new Response('unavailable', { status: 503, headers: { 'retry-after': '3' } }),
+    );
+    await expect(
+      transcribeVodAudioWindow({
+        wavBytes: new Uint8Array([1, 2]),
+        windowStartSec: 0,
+        sourceLang: 'en',
+        settings,
+        fetchImpl: fetch503,
+      }),
+    ).rejects.toMatchObject({ provider: 'deepgram', status: 503, retryAfterMs: 3000 });
   });
 });

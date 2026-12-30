@@ -8,6 +8,7 @@ import type {
   BilingualContextPair,
   TranslationContextConfig,
 } from '../shared/types';
+import { fetchGeminiWithThinkingFallback } from './gemini-thinking';
 import type {
   AudioAdapterCallbacks,
   AudioProviderAdapter,
@@ -25,8 +26,6 @@ export interface GeminiAudioVadConfig {
   readonly fetchImpl?: FetchLike;
   readonly nowMs?: () => number;
 }
-
-const GEMINI_THINKING_MODEL_RE = /gemini-(?:2\.5|3)/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -339,11 +338,13 @@ export function createGeminiAudioVadAdapter(
       const timeoutId = setTimeout(() => controller.abort(), requestTimeoutMs);
 
       try {
-        const res = await fetchFn(endpoint, {
-          method: 'POST',
+        const res = await fetchGeminiWithThinkingFallback({
+          fetchImpl: fetchFn,
+          url: endpoint,
+          model,
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,
-          body: JSON.stringify({
+          buildBody: (thinkingConfig) => ({
             systemInstruction: {
               parts: [{ text: built.systemPrompt }],
             },
@@ -365,9 +366,7 @@ export function createGeminiAudioVadAdapter(
               temperature: 0.1,
               maxOutputTokens: 256,
               responseMimeType: 'application/json',
-              ...(GEMINI_THINKING_MODEL_RE.test(model)
-                ? { thinkingConfig: { thinkingBudget: 0 } }
-                : {}),
+              ...(thinkingConfig ? { thinkingConfig } : {}),
             },
           }),
         });

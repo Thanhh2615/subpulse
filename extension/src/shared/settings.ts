@@ -33,6 +33,7 @@ const RETIRED_GEMINI_LIVE_MODELS = new Set<string>([
   'gemini-2.0-flash-exp',
   'gemini-2.5-flash-preview-native-audio-dialog',
 ]);
+const LEGACY_GEMINI_FLASH_MODELS = new Set<string>(['gemini-2.5-flash']);
 const VALID_TEXT_TRANSLATORS: readonly TextTranslatorId[] = [
   'google-free',
   'gemini-flash',
@@ -88,7 +89,7 @@ export const DEFAULT_SETTINGS: SubPulseSettings = {
   localHost: '127.0.0.1',
   localPort: 8765,
   geminiLiveModel: 'gemini-2.5-flash-native-audio-preview-12-2025',
-  geminiFlashModel: 'gemini-2.5-flash',
+  geminiFlashModel: 'gemini-3.5-flash-lite',
   groqWhisperModel: 'whisper-large-v3-turbo',
   openaiWhisperModel: 'whisper-1',
   localWhisperModel: 'small',
@@ -334,9 +335,18 @@ export function sanitizeSettings(raw: unknown): SubPulseSettings {
       }
       return rawModel;
     })(),
-    geminiFlashModel:
-      coerceString(raw.geminiFlashModel, DEFAULT_SETTINGS.geminiFlashModel, 128) ||
-      DEFAULT_SETTINGS.geminiFlashModel,
+    geminiFlashModel: (() => {
+      const rawModel = coerceString(
+        raw.geminiFlashModel,
+        DEFAULT_SETTINGS.geminiFlashModel,
+        128,
+      );
+      const normalized = rawModel.replace(/^models\//, '');
+      if (!normalized || LEGACY_GEMINI_FLASH_MODELS.has(normalized)) {
+        return DEFAULT_SETTINGS.geminiFlashModel;
+      }
+      return rawModel;
+    })(),
     groqWhisperModel:
       coerceString(raw.groqWhisperModel, DEFAULT_SETTINGS.groqWhisperModel, 128) ||
       DEFAULT_SETTINGS.groqWhisperModel,
@@ -490,7 +500,7 @@ export async function loadSettings(): Promise<SubPulseSettings> {
 }
 
 export async function saveSettings(
-  patch: Partial<SubPulseSettings> & {
+  patch: Partial<Omit<SubPulseSettings, 'keys' | 'shortcuts'>> & {
     keys?: Partial<ApiKeysConfig>;
     shortcuts?: Partial<ShortcutMap>;
   },

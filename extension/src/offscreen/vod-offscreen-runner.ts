@@ -1,6 +1,7 @@
 import {
   decodeBase64ToUint8Array,
   transcribeVodAudioWindow,
+  VodTranscribeError,
   type VodTranscribeWindowInput,
   type VodTranscribeWindowResult,
 } from '../providers/vod-transcriber';
@@ -23,6 +24,7 @@ import {
   downmixChannelsToMono,
   resampleMonoFloatToInt16,
 } from './vod-pcm-resample';
+import { createByteBoundedLru } from './vod-pcm-cache';
 import { encodePcm16ToWav } from './wav-encoder';
 
 export interface VodWorkerLike {
@@ -62,6 +64,8 @@ export interface VodOffscreenRunner {
 const DEFAULT_RPC_BUDGET_MS = 20_000;
 const MIN_AUDIO_SAMPLES = Math.floor(VOD_TARGET_SAMPLE_RATE * 0.25);
 const MIN_STT_BUDGET_MS = 500;
+const MAX_MSE_FALLBACK_CACHE_ENTRIES = 2;
+const MAX_MSE_FALLBACK_CACHE_BYTES = 8 * 1024 * 1024;
 
 function roundSec(value: number): number {
   return Math.round(Math.max(0, value) * 1000) / 1000;
@@ -102,6 +106,14 @@ interface ActiveTabJob {
   cancelled: boolean;
 }
 
+function isDataCloneError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    Reflect.get(err, 'name') === 'DataCloneError'
+  );
+}
+
 export function createVodOffscreenRunner(deps: VodOffscreenRunnerDeps): VodOffscreenRunner {
   const nowFn = deps.nowMs ?? (() => Date.now());
   const rpcBudgetMs = Math.max(1000, deps.rpcBudgetMs ?? DEFAULT_RPC_BUDGET_MS);
@@ -113,7 +125,11 @@ export function createVodOffscreenRunner(deps: VodOffscreenRunnerDeps): VodOffsc
 
   let worker: VodWorkerLike | null = null;
   const pendingDecodes = new Map<string, PendingDecode>();
-  const activeTabJobs = new Map<number, ActiveTabJob>();
+  const activeTabJobs = new Map<number, Map<string, ActiveTabJob>>();
+  const mseFallbackCache = createByteBoundedLru<Int16Array>({
+    maxEntries: MAX_MSE_FALLBACK_CACHE_ENTRIES,
+    maxBytes: MAX_MSE_FALLBACK_CACHE_BYTES,
+  });
 
   function failAllPendingDecodes(code: VodDecodeErrorCode, message: string): void {
     for (const [jobId, entry] of pendingDecodes.entries()) {
@@ -129,7 +145,7 @@ export function createVodOffscreenRunner(deps: VodOffscreenRunnerDeps): VodOffsc
     }
     const created = createWorkerFn();
     created.onmessage = (event: MessageEvent<unknown>): void => {
-      if (!isWorkerResult(event.data)) {
+      if (worker !== created || !isWorkerResult(event.data)) {
         return;
       }
       const pending = pendingDecodes.get(event.data.jobId);
@@ -141,6 +157,9 @@ export function createVodOffscreenRunner(deps: VodOffscreenRunnerDeps): VodOffsc
       pending.resolve(event.data);
     };
     created.onerror = (event: ErrorEvent): void => {
+      if (worker !== created) {
+        return;
+      }
       const msg = event.message || 'VOD decode worker crashed';
       worker = null;
       try {
@@ -148,7 +167,7 @@ export function createVodOffscreenRunner(deps: VodOffscreenRunnerDeps): VodOffsc
       } catch {
         // Ignore terminate errors
       }
-      failAllPendingDecodes('CODEC_UNSUPPORTED', msg);
+      failAllPendingDecodes('TRANSCRIBE_FAILED', msg);
     };
     worker = created;
     return created;
@@ -156,26 +175,27 @@ export function createVodOffscreenRunner(deps: VodOffscreenRunnerDeps): VodOffsc
 
   function runWorkerDecode(
     request: VodProcessWindowRequest,
+    workerJobId: string,
     timeoutMs: number,
   ): Promise<VodDecodeWorkerResult> {
     const activeWorker = ensureWorker();
     return new Promise<VodDecodeWorkerResult>((resolve) => {
       const timer = setTimeout(() => {
-        pendingDecodes.delete(request.jobId);
+        pendingDecodes.delete(workerJobId);
         try {
-          activeWorker.postMessage({ type: 'CANCEL_JOB', jobId: request.jobId });
+          activeWorker.postMessage({ type: 'CANCEL_JOB', jobId: workerJobId });
         } catch {
           // Ignore worker post errors
         }
         resolve({
           ok: false,
-          jobId: request.jobId,
-          errorCode: 'FETCH_BLOCKED',
+          jobId: workerJobId,
+          errorCode: 'DECODE_TIMEOUT',
           error: `VOD worker decode exceeded ${timeoutMs}ms budget`,
         });
       }, Math.max(250, timeoutMs));
 
-      pendingDecodes.set(request.jobId, {
+      pendingDecodes.set(workerJobId, {
         tabId: request.tabId,
         resolve,
         timer,
@@ -183,7 +203,7 @@ export function createVodOffscreenRunner(deps: VodOffscreenRunnerDeps): VodOffsc
 
       const workerReq: VodDecodeWorkerRequest = {
         type: 'DECODE_WINDOW',
-        jobId: request.jobId,
+        jobId: workerJobId,
         windowStartSec: request.windowStartSec,
         windowEndSec: request.windowEndSec,
         source: request.source,
@@ -192,54 +212,42 @@ export function createVodOffscreenRunner(deps: VodOffscreenRunnerDeps): VodOffsc
         activeWorker.postMessage(workerReq);
       } catch (err: unknown) {
         clearTimeout(timer);
-        pendingDecodes.delete(request.jobId);
+        pendingDecodes.delete(workerJobId);
+        const msg =
+          err instanceof Error ? err.message : 'Failed to post decode request to worker';
+        if (isDataCloneError(err)) {
+          resolve({
+            ok: false,
+            jobId: workerJobId,
+            errorCode: 'TRANSCRIBE_FAILED',
+            error: msg,
+          });
+          return;
+        }
+        if (worker === activeWorker) {
+          worker = null;
+          try {
+            activeWorker.terminate();
+          } catch {
+            // Ignore terminate errors
+          }
+        }
+        failAllPendingDecodes('TRANSCRIBE_FAILED', msg);
         resolve({
           ok: false,
-          jobId: request.jobId,
-          errorCode: 'CODEC_UNSUPPORTED',
-          error: err instanceof Error ? err.message : 'Failed to post decode request to worker',
+          jobId: workerJobId,
+          errorCode: 'TRANSCRIBE_FAILED',
+          error: msg,
         });
       }
     });
   }
 
-  async function tryOfflineMseFallback(
+  function sliceFallbackPcm(
+    fullPcm: Int16Array,
     source: Extract<VodSourceDescriptor, { readonly kind: 'mse-segment' }>,
     jobId: string,
-  ): Promise<VodDecodeWorkerResult | null> {
-    const initBytes =
-      source.initBase64.trim().length === 0
-        ? new Uint8Array(0)
-        : decodeBase64ToUint8Array(source.initBase64, MAX_MSE_INIT_BYTES);
-    if (initBytes === null) {
-      return null;
-    }
-    const segBytes = decodeBase64ToUint8Array(source.segmentBase64, MAX_MSE_SEGMENT_BYTES);
-    if (segBytes === null || segBytes.byteLength === 0) {
-      return null;
-    }
-
-    const merged = new Uint8Array(initBytes.byteLength + segBytes.byteLength);
-    if (initBytes.byteLength > 0) {
-      merged.set(initBytes, 0);
-    }
-    merged.set(segBytes, initBytes.byteLength);
-
-    const audioBuf = await offlineDecodeFn(merged.buffer);
-    if (!audioBuf || audioBuf.length <= 0 || audioBuf.numberOfChannels <= 0) {
-      return null;
-    }
-
-    const channels: Float32Array[] = [];
-    for (let ch = 0; ch < audioBuf.numberOfChannels; ch += 1) {
-      channels.push(audioBuf.getChannelData(ch));
-    }
-    const mono = downmixChannelsToMono(channels, audioBuf.length);
-    const fullPcm = resampleMonoFloatToInt16(mono, audioBuf.sampleRate, VOD_TARGET_SAMPLE_RATE);
-    if (fullPcm.length === 0) {
-      return null;
-    }
-
+  ): VodDecodeWorkerResult {
     const sliceOffsetSec = Math.max(0, source.sliceOffsetSec ?? 0);
     const startSample = Math.floor(sliceOffsetSec * VOD_TARGET_SAMPLE_RATE);
     if (startSample >= fullPcm.length) {
@@ -273,12 +281,66 @@ export function createVodOffscreenRunner(deps: VodOffscreenRunnerDeps): VodOffsc
     };
   }
 
+  async function tryOfflineMseFallback(
+    source: Extract<VodSourceDescriptor, { readonly kind: 'mse-segment' }>,
+    cacheKey: string | null,
+    jobId: string,
+  ): Promise<VodDecodeWorkerResult | null> {
+    if (cacheKey) {
+      const cachedPcm = mseFallbackCache.get(cacheKey);
+      if (cachedPcm) {
+        return sliceFallbackPcm(cachedPcm, source, jobId);
+      }
+    }
+
+    const initBytes =
+      source.initBase64.trim().length === 0
+        ? new Uint8Array(0)
+        : decodeBase64ToUint8Array(source.initBase64, MAX_MSE_INIT_BYTES);
+    if (initBytes === null) {
+      return null;
+    }
+    const segBytes = decodeBase64ToUint8Array(source.segmentBase64, MAX_MSE_SEGMENT_BYTES);
+    if (segBytes === null || segBytes.byteLength === 0) {
+      return null;
+    }
+
+    const merged = new Uint8Array(initBytes.byteLength + segBytes.byteLength);
+    if (initBytes.byteLength > 0) {
+      merged.set(initBytes, 0);
+    }
+    merged.set(segBytes, initBytes.byteLength);
+
+    const audioBuf = await offlineDecodeFn(merged.buffer);
+    if (!audioBuf || audioBuf.length <= 0 || audioBuf.numberOfChannels <= 0) {
+      return null;
+    }
+
+    const channels: Float32Array[] = [];
+    for (let ch = 0; ch < audioBuf.numberOfChannels; ch += 1) {
+      channels.push(audioBuf.getChannelData(ch));
+    }
+    const mono = downmixChannelsToMono(channels, audioBuf.length);
+    const fullPcm = resampleMonoFloatToInt16(mono, audioBuf.sampleRate, VOD_TARGET_SAMPLE_RATE);
+    if (fullPcm.length === 0) {
+      return null;
+    }
+    if (cacheKey) {
+      mseFallbackCache.set(cacheKey, fullPcm, fullPcm.byteLength);
+    }
+
+    return sliceFallbackPcm(fullPcm, source, jobId);
+  }
+
   function cancelTab(tabId: number): void {
-    const active = activeTabJobs.get(tabId);
-    if (active) {
+    const jobs = activeTabJobs.get(tabId);
+    if (!jobs || jobs.size === 0) {
+      return;
+    }
+    activeTabJobs.delete(tabId);
+    for (const active of jobs.values()) {
       active.cancelled = true;
       active.sttController.abort();
-      activeTabJobs.delete(tabId);
       const pending = pendingDecodes.get(active.jobId);
       if (pending) {
         clearTimeout(pending.timer);
@@ -305,22 +367,51 @@ export function createVodOffscreenRunner(deps: VodOffscreenRunnerDeps): VodOffsc
       request: VodProcessWindowRequest,
       settings: SubPulseSettings,
     ): Promise<VodProcessWindowResponse> {
-      cancelTab(request.tabId);
-
+      const workerJobId = `${request.tabId}:${request.frameId ?? 0}:${request.jobId}`;
+      const existingTabJobs = activeTabJobs.get(request.tabId);
+      if (existingTabJobs?.has(workerJobId)) {
+        return {
+          ok: false,
+          errorCode: 'CANCELLED',
+          error: 'Duplicate active VOD job',
+        };
+      }
       const sttController = new AbortController();
       const job: ActiveTabJob = {
-        jobId: request.jobId,
+        jobId: workerJobId,
         sttController,
         cancelled: false,
       };
-      activeTabJobs.set(request.tabId, job);
+      let tabJobs = existingTabJobs;
+      if (!tabJobs) {
+        tabJobs = new Map<string, ActiveTabJob>();
+        activeTabJobs.set(request.tabId, tabJobs);
+      }
+      tabJobs.set(workerJobId, job);
 
       const deadlineMs = nowFn() + rpcBudgetMs;
       let sttBudgetTimer: ReturnType<typeof setTimeout> | null = null;
 
       try {
         const decodeTimeoutMs = Math.max(500, Math.min(12_000, Math.floor(rpcBudgetMs * 0.7)));
-        let decodeResult = await runWorkerDecode(request, decodeTimeoutMs);
+        const mseCacheKey =
+          request.source.kind === 'mse-segment' &&
+          typeof request.source.segmentKey === 'string' &&
+          request.source.segmentKey.trim().length > 0
+            ? `${request.tabId}|${request.source.segmentKey}`
+            : null;
+        const workerRequest: VodProcessWindowRequest =
+          request.source.kind === 'mse-segment' && mseCacheKey !== null
+            ? { ...request, source: { ...request.source, segmentKey: mseCacheKey } }
+            : request;
+        const preCachedPcm =
+          request.source.kind === 'mse-segment' && mseCacheKey !== null
+            ? mseFallbackCache.get(mseCacheKey)
+            : null;
+        let decodeResult: VodDecodeWorkerResult =
+          preCachedPcm && request.source.kind === 'mse-segment'
+            ? sliceFallbackPcm(preCachedPcm, request.source, workerJobId)
+            : await runWorkerDecode(workerRequest, workerJobId, decodeTimeoutMs);
 
         if (job.cancelled) {
           return {
@@ -335,7 +426,11 @@ export function createVodOffscreenRunner(deps: VodOffscreenRunnerDeps): VodOffsc
           decodeResult.errorCode === 'CODEC_UNSUPPORTED' &&
           request.source.kind === 'mse-segment'
         ) {
-          const fallback = await tryOfflineMseFallback(request.source, request.jobId);
+          const fallback = await tryOfflineMseFallback(
+            request.source,
+            mseCacheKey,
+            workerJobId,
+          );
           if (job.cancelled) {
             return {
               ok: false,
@@ -417,17 +512,28 @@ export function createVodOffscreenRunner(deps: VodOffscreenRunnerDeps): VodOffsc
           };
         }
         const message = err instanceof Error ? err.message : 'VOD transcription failed';
+        const retryAfterMs =
+          err instanceof VodTranscribeError && typeof err.retryAfterMs === 'number'
+            ? err.retryAfterMs
+            : undefined;
+        const httpStatus = err instanceof VodTranscribeError ? err.status : undefined;
         return {
           ok: false,
           errorCode: 'TRANSCRIBE_FAILED',
           error: message,
+          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+          ...(httpStatus !== undefined ? { httpStatus } : {}),
         };
       } finally {
         if (sttBudgetTimer !== null) {
           clearTimeout(sttBudgetTimer);
         }
-        if (activeTabJobs.get(request.tabId) === job) {
-          activeTabJobs.delete(request.tabId);
+        const currentTabJobs = activeTabJobs.get(request.tabId);
+        if (currentTabJobs?.get(workerJobId) === job) {
+          currentTabJobs.delete(workerJobId);
+          if (currentTabJobs.size === 0) {
+            activeTabJobs.delete(request.tabId);
+          }
         }
       }
     },
@@ -438,6 +544,7 @@ export function createVodOffscreenRunner(deps: VodOffscreenRunnerDeps): VodOffsc
       for (const tabId of Array.from(activeTabJobs.keys())) {
         cancelTab(tabId);
       }
+      mseFallbackCache.clear();
       failAllPendingDecodes('CANCELLED', 'VOD offscreen runner disposed');
       if (worker) {
         try {
