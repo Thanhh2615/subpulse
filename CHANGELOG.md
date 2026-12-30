@@ -2,6 +2,25 @@
 
 All notable changes to **SubPulse** are documented in this file.
 
+## [1.3.1] - 2026-12-31
+
+### Fixed
+- **OpenAI-Compatible Reasoning Suppression Fallback (`text-translator.ts`):** Extracted shared `postWithReasoningEffortFallback` across batch and streaming OpenAI-compatible requests to send `reasoning_effort: "none"` by default for unknown reasoning models (such as `hy4-flash-free`), automatically caching and retrying once without the field on HTTP `400` instead of relying on a narrow model-name regex.
+- **Seek Race & Post-Seek Translation Stall (`vod-audio-lookahead.ts`, `controller.ts`, `service-worker.ts`, `vod-offscreen-runner.ts`, `offscreen.ts`, `content.ts`, `types.ts`):**
+  - Added epoch-scoped VOD cancellation (`epoch` / `beforeEpoch` / `VodCancelScope`) and `minValidEpochByFrame` tracking so delayed pre-seek `VOD_CANCEL_TAB` messages never cancel newly scheduled post-seek windows while stale pre-seek requests are still rejected; cleared `minValidEpochByFrame` on frame removal and sent unscoped `cancelVodTab()` on `dispose()` so reloaded iframes starting at epoch `0` are not poisoned.
+  - Added bounded `1000ms` retry when `CANCELLED` lands on a paused video with no in-flight jobs, and allowed 1 retry on transient `FETCH_BLOCKED` for a verified HLS manifest URL.
+  - Wired real mid-flight `AbortSignal` cancellation for `TRANSLATE_BATCH` via `TRANSLATE_CANCEL` keyed by `(tabId, frameId, requestId)` so pre-seek LLM requests abort cleanly without cross-frame collisions.
+  - Unified URL timestamp stripping into `normalizeVideoNavigationKey` (`shared/navigation-key.ts`) across `controller.ts`, `media-observer.ts`, and `page-hook.ts` so pure `?t=` seeks on non-YouTube URLs no longer wipe cues or manifests.
+
+### Changed
+- **Dialogue Context Quality Without Extra HTTP Calls (`prompt-builder.ts`, `translation-cache.ts`, `controller.ts`, `live-translator.ts`, `lookahead-scheduler.ts`, `vod-transcriber.ts`, `options.html`):**
+  - Added a static KV-cache-safe dialogue continuity instruction in batch and live text `systemPrompt` builders (preserving `custom` preset neutrality) and clarified `customSystemPrompt` helper text in Options.
+  - Bumped persistent translation cache schema from `v2` to `v3` with normalized single-line `prevContextSig` (empty when `contextWindowSize === 0`) and scoped `live-translator` `sessionCache` by the preceding context snapshot.
+  - Added `buildMissedBatchContext` in `controller.ts` so leading and interior cache hits are forwarded as bilingual reference pairs during partial-hit LLM calls (still 1 request).
+  - Made `LookaheadScheduler` concurrency buffer-aware (`URGENT_BUFFER_SEC = 4`): when dialogue context is enabled and an in-flight batch covers playback with lead buffer, the next batch waits to receive translated Vietnamese context instead of running blind in parallel.
+  - Raised VOD Deepgram `utt_split` / `WORD_PAUSE_SPLIT_SEC` from `0.55` to `0.75` seconds to reduce mid-sentence splits on brief pauses.
+  - Expanded Vitest suite to 47 test files (467 tests).
+
 ## [1.3.0] - 2026-12-30
 
 ### Added

@@ -1281,7 +1281,7 @@ async function init(): Promise<void> {
   const manifestVersion =
     typeof chrome !== 'undefined' && typeof chrome.runtime?.getManifest === 'function'
       ? chrome.runtime.getManifest().version
-      : '1.3.0';
+      : '1.3.1';
   if (updateCurrentVersionEl) {
     updateCurrentVersionEl.textContent = `v${manifestVersion}`;
   }
