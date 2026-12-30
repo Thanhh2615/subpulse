@@ -305,7 +305,7 @@ function resolveDefaultVersionUtil(): string {
     const raw = chrome.runtime.getManifest().version;
     return normalizeSemverTagUtil(raw) ?? raw;
   }
-  return '1.2.1';
+  return '1.3.0';
 }
 
 function resolveDefaultStorageUtil(): UpdateStoragePort | null {

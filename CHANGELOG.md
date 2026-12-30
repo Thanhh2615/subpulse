@@ -2,6 +2,24 @@
 
 All notable changes to **SubPulse** are documented in this file.
 
+## [1.3.0] - 2026-12-30
+
+### Added
+- **Adaptive Gemini Thinking Fallback (`gemini-thinking.ts`, `lru-cache.ts`):** Shared five-state fallback chain (`budget-0 -> budget-1 -> level-minimal -> level-low -> omit-config`) cached per model in a 32-entry LRU across text translation, Gemini Flash Audio VAD, and Gemini Live. Seeds `gemini-3.5-flash-lite` at `thinkingBudget: 1` to skip the cold-start HTTP 400 probe while preserving explicit/ambiguous rejection handling and transient `502/503/504` retries.
+- **VOD Audio Lookahead v2 Throughput Tuning (`vod-audio-lookahead.ts`, `vod-offscreen-runner.ts`, `vod-decode-engine.ts`, `vod-pcm-cache.ts`):**
+  - Adaptive `5s -> 15s` lookahead windows with a 2-slot parallel decode/transcribe pipeline, immediate slot refill, and gap backfill up to `12s` behind playback; lookahead horizon scales with `playbackRate` (up to `3x`, capped at `120s`).
+  - Overlapped HLS cold-start URL probes with manifest verification gating, `16 MB` `UrlSource` cache with `parallelism: 4`, and per-tab byte-bounded MSE full-segment PCM cache (`segmentKey`, LRU `2 x 8 MB`, `60s` full decode cap) with fallback-cache reuse.
+  - Deepgram transcription tuning (`smart_format`, `utt_split=0.55`), `DECODE_TIMEOUT` vs transient `TRANSCRIBE_FAILED` classification, capped exponential backoff honoring `Retry-After` (`429/503`) up to `60s`, and permanent STT `4xx` stop until settings change.
+  - Frame-accurate cue switching via `requestVideoFrameCallback` (`mediaTime`) with `timeupdate` fallback and allocation-free covered-horizon fast path.
+- **VOD-Scoped Scheduler Concurrency 2 (`lookahead-scheduler.ts`, `content.ts`):** Adds a resettable `maxConcurrency` override on `LookaheadScheduler.updateConfig` so active VOD lookahead cues overlap up to 2 translation batches (including seek-back) while restoring automatic live-subtitle concurrency (`contextSize === 0 ? 2 : 1`) and bilingual `contextPairs` when VOD cues clear or native/soft subtitles take over.
+- **Default Model & Provider Hardening (`settings.ts`, `model-fetcher.ts`, `controller.ts`, `vod-header-rules.ts`):** Defaults `geminiFlashModel` to `gemini-3.5-flash-lite` with legacy `gemini-2.5-flash` migration, filters unusable Gemini models and validates cached model options, hardens translation response parsing, and tightens scoped DNR header rules and VOD failure handling.
+
+### Changed
+- **Tests & Documentation:** Expanded automated test coverage to 47 Vitest test files (446 tests) covering VOD PCM caching, worker runtime, Gemini thinking fallback/retry, live translator, model picker, connection tester, runtime actions, translation response parser, and scheduler/content transition regressions; documented VOD lookahead and Gemini thinking behavior in `docs/ENGINES_AND_LATENCY.md` and `docs/ARCHITECTURE.md`.
+
+### Fixed
+- **Cold-Start & Seek Latency Regressions:** Eliminated the mandatory `thinkingBudget: 0` HTTP 400 probe for `gemini-3.5-flash-lite`, prevented stale in-flight VOD batches from overwriting seeked cues, and kept active `Retry-After` cooldowns blocking newly increased scheduler concurrency.
+
 ## [1.2.1] - 2026-12-19
 
 ### Added
